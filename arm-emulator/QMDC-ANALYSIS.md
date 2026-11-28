@@ -9735,3 +9735,62 @@ c0416b96 str r1,[r0,#0xc]
 (199M HOTPC), `TIMERIRQ=0`, `LCD 4/2/2`, `WFI=0`, aborts=0;
 `DRAMSCAN TASK=0 HISR=0 TIMR=0`, TCT_Schedule=0, minifb headless.
 Без флага: 200M, `RE=0`, `TIMERIRQ=3979`, `LCD 4/2/2`, `WFI=0`, aborts=0.
+
+## Точная инструкция изменения [0xC9C6FF1C] (2026-11-29)
+
+### Лог записей 0xC9C6FF10..30, шаги 0..753900
+
+```
+step=468754 pc=c005d304 lr=c005d2d5 addr=c1c6ff1c old=00000000 new=0007a094
+step=656757 pc=c0411bde lr=c04337b9 addr=c1c6ff18 new=c9d51700
+step=656757 pc=c0411bde lr=c04337b9 addr=c1c6ff20 new=00000040
+step=753829 pc=c0416b96 lr=c0416faf addr=c1c6ff1c old=0007a094 new=0
+step=753832 pc=c0416b9c lr=c0416faf addr=c1c6ff2c old=1 new=0
+step=753850 pc=c0416bd2 lr=c0416faf addr=c1c6ff15 old=12 new=13
+step=753851 pc=c0416bd4 lr=c0416faf addr=c1c6ff16 old=12 new=0
+```
+Между 656757 и 753829 **записей в 0xC9C6FF1C нет** — поле уже
+содержало `0x7A094` с шага 468754.
+
+### Дизассембл `0xC005D2C0..D310`
+
+```
+c005d2e8 ldr r0,[r4,#0xc]
+c005d2ea adds r0,r0,#3
+c005d2ec lsrs r0,r0,#2
+c005d2ee lsls r0,r0,#2        ; выравнивание длины региона по 4
+c005d2f0 cmp r0,#0x80
+c005d2f2 str r0,[r1,#8]       ; [r1+8] = выровненная длина
+c005d302 subs r0,r0,#0x80
+c005d304 str r0,[r1,#0xc]     ; [r1+0xC] = длина - 0x80 = 0x7A094
+```
+То есть `0xC9C6FF1C` — это **длина/смещение** региона, а не база;
+`0xC0411BDE` записывает релоцированную базу в соседние поля `[+8]`
+и `[+0x10]`, но не в `[+0xC]`. `0xC0416B96` затем вычитает длину
+сегмента (`0x7A094`) из этого же поля, обнуляя его, после чего
+`0xC0416A80` прибавляет `0x7A034`.
+
+### Дизассембл `0xC0416F20..7040` (вызывающий 0xC0416A80)
+
+```
+c0416fa6 movs r1,r5; movs r0,r4; bl c0416b42     ; проверить сегмент
+c0416fae ldr r1,[r5,#0x14]
+c0416fb0 movs r0,r6; adds r0,#0x4c
+c0416fb4 cmp r1,r0
+c0416fb6 blo c0416fc8
+c0416fb8 movs r1,r6; movs r0,r5; bl c0416d18     ; получить смещение
+c0416fc0 movs r1,r0; movs r0,r4
+c0416fc4 bl c0416a80                              ; lr = 0xC0416FC9
+```
+
+Попытка проставить абсолютную базу `0xC9D517A0` в момент записи
+`0xC005D304` не изменила исход — поле действительно используется как
+длина, и «потеря базы 0xC9CD770C» является особенностью модели
+прошивки, а не эффектом обхода кучи из workarounds.
+
+### Итог полного прогона 200M
+
+48 `[FW-LOG]`; `RE=1` (assert `0x22`), self-loop `0xC03E0114`
+(199M HOTPC), `TIMERIRQ=0`, `LCD 4/2/2`, `WFI=0`, aborts=0;
+`DRAMSCAN TASK=0 HISR=0 TIMR=0`, TCT_Schedule=0, minifb headless.
+Без флага: 200M, `RE=0`, `TIMERIRQ=3979`, `LCD 4/2/2`, `WFI=0`, aborts=0.
