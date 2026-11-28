@@ -30,6 +30,8 @@ pub struct NandController {
     smd_count: usize,
     /// EFSPARTI: (phys_start, num_blocks, packed_start) для 12 разделов.
     efsparti: Vec<(u32, u32, u32)>,
+    /// Диапазоны, загруженные из .cla (упакованные образы разделов).
+    cla_ranges: Vec<(u32, u32)>,
 }
 
 impl NandController {
@@ -37,7 +39,7 @@ impl NandController {
         let mut n = Self {
             sparse: Vec::new(), fifo: [0; 2112], command: 0xFF,
             column: 0, row: 0, fifo_pos: 0, status14: 3, pio_remaining: 0, pio_done: false, irq_pending: false, active: false, irq_delay: 0, irq_servicing: false, nand_cmd: 0, id_idx: 0,
-            smd_pages: Vec::new(), smd_spare: Vec::new(), smd_count: 0, efsparti: Vec::new(),
+            smd_pages: Vec::new(), smd_spare: Vec::new(), smd_count: 0, efsparti: Vec::new(), cla_ranges: Vec::new(),
         };
         let bin = Path::new(dir).join("C3520XFLJ1_BIN");
         // Блок 0: честная таблица разделов EFSPARTI из factory-дампа .smd.
@@ -91,7 +93,7 @@ impl NandController {
         }
         n.add(0x000000, block0);
         n.add(0x020000, load_cla(&bin, "C3520XELaFleur.bmp", 0x20000));
-        n.add(0x040000, load_raw(&bin, "C3520XELaFleur.bootlcdact", 0x20000));
+        n.add_cla(0x040000, load_raw(&bin, "C3520XELaFleur.bootlcdact", 0x20000));
         n.add(0x060000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_CB_ROOT", 0x20000));
         n.add(0x080000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_CB_MAIN", 0xC00000));
         n.add(0xC80000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_NCB_DSP", 0x60000));
@@ -116,6 +118,11 @@ impl NandController {
 
     fn add(&mut self, off: u32, data: Vec<u8>) { self.sparse.push((off, data)); }
 
+    fn add_cla(&mut self, off: u32, data: Vec<u8>) {
+        self.cla_ranges.push((off, data.len() as u32));
+        self.sparse.push((off, data));
+    }
+
     pub fn load_decompressed(&mut self, off: u32, data: Vec<u8>) {
         self.sparse.retain(|(o, _)| *o != off);
         if !data.is_empty() { self.sparse.push((off, data)); }
@@ -137,6 +144,16 @@ impl NandController {
     }
 
     pub fn read_image(&self, addr: u32) -> u8 {
+        // Разделы с готовым упакованным образом .cla имеют приоритет
+        // над сжатыми страницами .smd.
+        for &(o, len) in &self.cla_ranges {
+            if addr >= o && addr < o.wrapping_add(len) {
+                let i = (addr - o) as usize;
+                if let Some(&(_, ref b)) = self.sparse.iter().find(|&&(o2, _)| o2 == o) {
+                    if i < b.len() { return b[i]; }
+                }
+            }
+        }
         if let Some(p) = self.smd_page(addr) {
             return self.smd_pages[p][(addr % 0x800) as usize];
         }
@@ -169,6 +186,17 @@ impl NandController {
     /// Spare/OOB страницы: 3 байта ECC на каждый из 4 секторов по 512 байт
     /// со смещениями 1, 0x11, 0x21, 0x31 (как читает 0xC0A8A870).
     pub fn spare_for_page(&self, page_addr: u32) -> [u8; 0x40] {
+        if self.cla_ranges.iter().any(|&(o, len)| page_addr >= o && page_addr < o.wrapping_add(len)) {
+            let mut out = [0xFFu8; 0x40];
+            for sec in 0..4u32 {
+                let mut buf = [0u8; 512];
+                for i in 0..512usize { buf[i] = self.read_image(page_addr.wrapping_add(sec * 512 + i as u32)); }
+                let e = Self::sector_ecc(&buf);
+                let o = 1usize + sec as usize * 0x10;
+                out[o..o + 3].copy_from_slice(&e);
+            }
+            return out;
+        }
         if let Some(p) = self.smd_page(page_addr) {
             return self.smd_spare[p];
         }
