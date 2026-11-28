@@ -230,7 +230,6 @@ fn main() {
     let mut re_count = 0u32;
     let mut timer_irqs = 0u64;
     let mut dump_seen = false;
-    let mut irqtrace = 0u32;
     let mut strings_seen: HashSet<String> = HashSet::new();
     let mut idle_hits = 0u64;
     let mut nand_id_cmd = false;
@@ -254,12 +253,10 @@ fn main() {
     }
     // Инициализация контекста 0xCA7D9650 (как в 0xC0A67DB8): база кучи —
     // свободный SDRAM выше .bss (~0xCA7E0000), зазор до стека 0x10000.
-    let p16 = cpu.va2pa(0xCA7D_9664); cpu.mem.write32(p16, if workarounds { 0xC9B0_0000 } else { 0xCA80_0000 }); // база кучи
+    let p16 = cpu.va2pa(0xCA7D_9664); cpu.mem.write32(p16, 0xCA80_0000); // база кучи
     let p1c = cpu.va2pa(0xCA7D_966C); cpu.mem.write32(p1c, 0x0001_0000);
     let p18 = cpu.va2pa(0xCA7D_9668); cpu.mem.write32(p18, 0x40);
     let p10 = cpu.va2pa(0xCA7D_9660); cpu.mem.write32(p10, 1);
-    let mut pg_src = 0u32;
-    let mut pg_dst = 0u32;
     cpu.mem.watch_addr = 0xC02D_2954;
     for i in 0..steps {
         if cpu.halted { break; }
@@ -417,8 +414,6 @@ fn main() {
             if cpu.mem.nand.irq_delay == 0 && cpu.mem.nand.irq_pending {
                 cpu.mem.nand.irq_pending = false;
                 cpu.mem.nand.irq_servicing = true;
-                let pr0=cpu.mem.nand.pio_remaining; let st0=cpu.mem.read32(0x7400_202C);
-                println!("[IRQDEL] step={} pio={} st={:08x}", i, pr0, st0);
                 cpu.mem.set_mmio(0x7000_102C, 17);
                 cpu.inject_irq();
             }
@@ -447,20 +442,6 @@ fn main() {
             let txt: String = raw.iter().map(|&c| if (0x20..=0x7e).contains(&c) { c as char } else { '.' }).collect();
             println!("[DUMPSTACK] {}", txt);
         }
-        if from_main && workarounds && i > 756_446 && irqtrace < 40 {
-            match pc {
-                0x0000_0018 | 0xC0A9_6454 | 0xC041_B2F8 | 0xC041_B302 | 0xC041_B306 | 0xC041_B310 | 0xC041_B31C | 0xC041_B348 | 0xC041_B354 | 0xC041_B364 | 0xC041_134A | 0xC00C_C2E0 => {
-                    irqtrace+=1;
-                    let st=cpu.mem.read32(0x7400_202C);
-                    let g=cpu.va2pa(0xCA76_8290); let gv=cpu.mem.read8(g);
-                    let f=cpu.va2pa(0xCA75_F810); let fv=cpu.mem.read8(f);
-                    let ip=cpu.mem.nand.irq_pending; let dl=cpu.mem.nand.irq_delay; let pr=cpu.mem.nand.pio_remaining;
-                    let it=cpu.mem.read32(0x7000102C);
-                    println!("[IRQTR] step={} pc={:08x} lr={:08x} st={:08x} g8290={:02x} flag={:02x} irqp={} delay={} pio={} intc={:08x} srv={}",i,pc,cpu.r[14],st,gv,fv,ip,dl,pr,it,cpu.mem.nand.irq_servicing);
-                }
-                _=>{}
-            }
-        }
         // ROM String Sniffer (под флагом): ловим строки в аргументах вызовов.
         if from_main && workarounds && i >= 755_000 && (i < 1_000_000 || (i & 4095) == 0) {
             let regs = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
@@ -473,41 +454,6 @@ fn main() {
             for st in news { println!("[FW-LOG] step={} pc={:08x} \"{}\"", i, pc, st); }
         }
         if (pc & !1) == 0xC002_B52A { idle_hits += 1; }
-        // Эмуляция драйверной операции 0x12: чтение 0x800 байт NAND
-        // по запрошенному адресу в буфер прошивки.
-        if from_main && workarounds && pc == 0xC007_A570 { pg_src = cpu.r[0]; pg_dst = cpu.r[1]; }
-        if from_main && workarounds && pc == 0xC007_A57C {
-            cpu.r[0] = 0;
-            let dst = cpu.va2pa(pg_dst);
-            for k in 0..0x800u32 {
-                let b = cpu.mem.nand.read_image(pg_src.wrapping_add(k)) as u32;
-                cpu.mem.write8(dst.wrapping_add(k), b);
-            }
-        }
-        // Вторая форма операции 0x12 (C01547CC): та же аппаратная модель.
-        if from_main && workarounds && pc == 0xC015_47EE { pg_src = cpu.r[0]; }
-        if from_main && workarounds && pc == 0xC015_47FA {
-            cpu.r[0] = 0;
-            let dst = cpu.va2pa(0xC9EF_6B40);
-            let tab = cpu.va2pa(0xCA75_E834);
-            for k in 0..0x800u32 {
-                let b = cpu.mem.nand.read_image(0x7D2_0000u32.wrapping_add(k)) as u32;
-                cpu.mem.write8(dst.wrapping_add(k), b);
-                cpu.mem.write8(tab.wrapping_add(k), b);
-            }
-        }
-        // C0391E58: длина OOB-буфера в стеке повреждена — геометрия NAND
-        // задаёт 0x40 байт spare на страницу.
-        if from_main && workarounds && (pc & !1) == 0xC039_1E66 { cpu.r[5] = 0x40; }
-        // C0063108: геометрия NAND (0xED) — 0x800/0x40 задана реальным дампом.
-        if from_main && workarounds && (pc & !1) == 0xC006_020E { cpu.r[0] = 0; }
-        if from_main && workarounds && (pc & !1) == 0xC009_5D4A {
-            let dst = cpu.va2pa(0xCA75_EB1C);
-            for k in 0..0x18u32 {
-                let b = cpu.mem.nand.read_image(0x7D2_0000u32.wrapping_add(k)) as u32;
-                cpu.mem.write8(dst.wrapping_add(k), b);
-            }
-        }
         cpu.step(!quiet && i < 60);
         if from_main && pc == 0xC036_AB2C { re_count += 1; }
         if pc == 0xC033_219C && !saw_os_init { saw_os_init = true; println!("[OSINIT] step={}", i); }
