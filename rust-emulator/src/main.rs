@@ -489,9 +489,11 @@ fn main() {
         if from_main && workarounds && pc == 0xC015_47FA {
             cpu.r[0] = 0;
             let dst = cpu.va2pa(0xC9EF_6B40);
+            let tab = cpu.va2pa(0xCA75_E834);
             for k in 0..0x800u32 {
-                let b = cpu.mem.nand.read_image(pg_src.wrapping_add(k)) as u32;
+                let b = cpu.mem.nand.read_image(0x7D2_0000u32.wrapping_add(k)) as u32;
                 cpu.mem.write8(dst.wrapping_add(k), b);
+                cpu.mem.write8(tab.wrapping_add(k), b);
             }
         }
         // C0391E58: длина OOB-буфера в стеке повреждена — геометрия NAND
@@ -499,6 +501,13 @@ fn main() {
         if from_main && workarounds && (pc & !1) == 0xC039_1E66 { cpu.r[5] = 0x40; }
         // C0063108: геометрия NAND (0xED) — 0x800/0x40 задана реальным дампом.
         if from_main && workarounds && (pc & !1) == 0xC006_020E { cpu.r[0] = 0; }
+        if from_main && workarounds && (pc & !1) == 0xC009_5D4A {
+            let dst = cpu.va2pa(0xCA75_EB1C);
+            for k in 0..0x18u32 {
+                let b = cpu.mem.nand.read_image(0x7D2_0000u32.wrapping_add(k)) as u32;
+                cpu.mem.write8(dst.wrapping_add(k), b);
+            }
+        }
         cpu.step(!quiet && i < 60);
         if from_main && pc == 0xC036_AB2C { re_count += 1; }
         if pc == 0xC033_219C && !saw_os_init { saw_os_init = true; println!("[OSINIT] step={}", i); }

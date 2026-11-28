@@ -113,6 +113,13 @@ impl NandController {
         for blk in 0x3EAu32..=0x3FFu32 {
             n.add(blk.wrapping_shl(0x11), svc.clone());
         }
+        // Блок 0x3E9: дескриптор paging-таблицы для операции 0x12.
+        let mut pg = vec![0u8; 0x800];
+        pg[0..4].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        pg[4..8].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        pg[8..12].copy_from_slice(&8u32.to_le_bytes());
+        pg[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        n.add(0x3E9u32 << 0x11, pg);
         n
     }
 
