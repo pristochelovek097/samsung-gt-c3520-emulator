@@ -126,6 +126,24 @@ fn main() {
     let mut fb: Vec<u32> = vec![0; 240 * 320];
     let mut gui_open = gui && window.is_some();
     let skip_log = args.iter().any(|a| a == "--skip-log");
+    let mmio_window = args.iter().find_map(|a| {
+        let v = a.strip_prefix("--mmio-trace=")?;
+        let mut p = v.split(':');
+        let parse = |s: &str| s.parse::<u64>().unwrap_or_else(|_| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0));
+        Some((parse(p.next()?), parse(p.next()?)))
+    });
+    let val_window = args.iter().find_map(|a| {
+        let v = a.strip_prefix("--valtrace=")?;
+        let mut p = v.split(':');
+        let parse = |s: &str| s.parse::<u32>().unwrap_or_else(|_| parse_u32(s));
+        Some((parse(p.next()?), parse(p.next()?)))
+    });
+    let addr_window = args.iter().find_map(|a| {
+        let v = a.strip_prefix("--addrtrace=")?;
+        let mut p = v.split(':');
+        let parse = |s: &str| s.trim_start_matches("0x").parse::<u32>().unwrap_or_else(|_| u32::from_str_radix(s, 16).unwrap_or(0));
+        Some((parse(p.next()?), parse(p.next()?)))
+    });
     let workarounds = args.iter().any(|a| a == "--boot-workarounds")
         || std::env::var("QMDC_WORKAROUNDS").map(|v| v == "1").unwrap_or(false);
     memory::WORKAROUNDS.store(workarounds, std::sync::atomic::Ordering::Relaxed);
@@ -182,6 +200,9 @@ fn main() {
     }
     mem.write32(0xC1F2_A254, 0xC9D5_0100);
     let mut cpu = Arm::new(&mut mem);
+    cpu.mem.trace_range = mmio_window;
+    cpu.mem.trace_value = val_window;
+    cpu.mem.trace_addr = addr_window;
     cpu.strict_mmu = args.iter().any(|a| a == "--strict-mmu");
     cpu.trace_all = trace_all;
     cpu.irq_limit = 0;
@@ -262,6 +283,7 @@ fn main() {
         if cpu.halted { break; }
         let pc = cpu.r[15];
         cpu.mem.watch_pc = pc;
+        cpu.mem.trace_step = i;
         if i == 1000 { cpu.mem.code_watch_enabled = true; cpu.mem.text_readonly = true; }
         if i == 421_000_000 { cpu.mem.pt_watch_enabled = true; }
         // HOTPC: считаем редко (раз в 4096 тактов), чтобы не тормозить цикл

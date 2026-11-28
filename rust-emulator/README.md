@@ -23,6 +23,14 @@ cargo build --release
 Флаги: `--start-root`, `--from-main`, `--gui`, `--skip-log`, `--trace-mmio`,
 `--trace-all`, `quiet`.
 
+Диагностика шины (для разбора аппаратных барьеров):
+`--boot-workarounds` (включает модель DMA/NAND), `--mmio-trace=START:END`
+(пошаговый лог банков DMA `0x70004xxx`, NAND `0x740020xx`, INTC `0x700010xx`),
+`--valtrace=LO:HI` (записи со значением в диапазоне),
+`--addrtrace=LO:HI` (доступы к диапазону адресов).
+Модель DMA считывает дескриптор запроса с шины, копирует страницу NAND
+(2048 байт + OOB) в SDRAM и выставляет готовность канала/IRQ в INTC.
+
 ## Реализовано (1-в-1 с Java-портом)
 
 - `arm.rs`: CP15 ID-регистры ARM926EJ-S (MIDR `0x41069265`, CTR `0x1D112152`,

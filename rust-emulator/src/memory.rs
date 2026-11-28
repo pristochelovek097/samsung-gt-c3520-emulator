@@ -30,6 +30,16 @@ pub struct Memory {
     pub pt_writes: Vec<(u32, u32, u32, u32)>,
     pub fifo_bytes: Vec<(u32, u8)>,
     pub pmu_writes: Vec<(u32, u32)>,
+    /// Диагностическое окно трассировки MMIO (DMA/NAND/INTC): (start, end) шагов.
+    pub trace_range: Option<(u64, u64)>,
+    pub trace_step: u64,
+    /// Диагностика: все записи со значением в заданном диапазоне.
+    pub trace_value: Option<(u32, u32)>,
+    /// Диагностика: все доступы к адресам в заданном диапазоне.
+    pub trace_addr: Option<(u32, u32)>,
+    /// DMA-контроллер (0x70004xxx): дескриптор запроса, найденный на шине.
+    /// (адрес дескриптора в SDRAM, физический адрес NAND)
+    pub dma_request: Option<(u32, u32)>,
 }
 
 impl Memory {
@@ -47,7 +57,108 @@ impl Memory {
             code_watch_enabled: false, code_writes: Vec::new(),
             text_readonly: false,
             pt_watch_enabled: false, pt_writes: Vec::new(), fifo_bytes: Vec::new(), pmu_writes: Vec::new(),
+            trace_range: None, trace_step: 0, trace_value: None, trace_addr: None,
+            dma_request: None,
         }
+    }
+
+    /// Аппаратная модель DMA: прошивка пишет дескриптор запроса в SDRAM
+    /// (поле +0x14 — номер блока NAND << 16, +0x18 — приёмник, +0x1C — длина).
+    /// Контроллер перехватывает запись дескриптора с шины и по команде старта
+    /// канала (0x70004008, бит 0x40000000) выполняет пересылку NAND → SDRAM.
+    #[inline]
+    fn dma_snoop(&mut self, addr: u32, value: u32) {
+        if !crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        if addr < DRAM_BASE || addr >= DRAM_BASE + DRAM_LEN as u32 { return; }
+        // Номер блока NAND в старших 16 битах (0x03EA0000 = блок 0x3EA).
+        // Дескриптор формируется в верхней SDRAM (стек прошивки).
+        let block = value >> 16;
+        if !(0x100..=0x400).contains(&block) || value & 0xFFFF != 0 { return; }
+        // Адреса в Memory — физические (VA 0xC9xxxxxx → PA 0xC1xxxxxx).
+        if !(0xC100_0000..0xC300_0000).contains(&addr) { return; }
+        let desc = addr.wrapping_sub(0x14);
+        let src = block.wrapping_shl(17);
+        self.dma_request = Some((desc, src));
+    }
+
+    /// Завершение DMA-трансфера: реальное копирование страницы NAND (MAIN+OOB)
+    /// в буфер SDRAM, выставление битов готовности и DMA IRQ в INTC.
+    #[inline]
+    fn dma_complete(&mut self, mask: u32) {
+        if mask & 0x4000_0000 == 0 { return; }
+        let Some((desc, src)) = self.dma_request.take() else { return; };
+        // Дескриптор запроса READ PAGE: cmd2=0x30, dst в SDRAM, len = 0x800.
+        if self.read32_raw(desc) != 0x30 { return; }
+        let dst = self.read32_raw(desc.wrapping_add(0x18));
+        let len = self.read32_raw(desc.wrapping_add(0x1C));
+        if !(0xC900_0000..0xCB00_0000).contains(&dst) { return; }
+        if len < 0x40 || len > 0x20_0000 || !len.is_power_of_two() { return; }
+        // MMU-отображение верхнего SDRAM: VA 0xC9xxxxxx → PA 0xC1xxxxxx.
+        let dst_pa = dst.wrapping_sub(0x0800_0000);
+        let pa = dst_pa.wrapping_sub(DRAM_BASE) as usize;
+        for k in 0..len as usize {
+            if pa + k < self.dram.len() {
+                self.dram[pa + k] = self.nand.read_image(src.wrapping_add(k as u32)) as u8;
+            }
+        }
+        // FIFO OOB-данных NAND (0x74002140..0x7400217C): драйвер вычитывает
+        // его в стековый буфер ECC перед проверкой секторов.
+        let spare = self.nand.spare_for_page(src);
+        // Dрайвер читает FIFO в буфер ECC; первый байт OOB (0xFF) не используется,
+        // поэтому в FIFO передаются байты начиная со смещения 1.
+        for k in 0..16usize {
+            let o = 1usize + k*0x10;
+            let v = if k < 4 {
+                u32::from_le_bytes([spare[o], spare[o+1], spare[o+2], spare[o+3]])
+            } else { 0xFFFF_FFFF };
+            self.write32(0x7400_2140u32.wrapping_add(k as u32 * 4), v);
+        }
+        // OOB: 0x40 байт ECC/служебной информации в буфер приёмника.
+        let oob_dst = self.read32_raw(desc.wrapping_add(0x20));
+        let oob_len = (self.read32_raw(desc.wrapping_add(0x24)) & 0xFF).max(0x40);
+        let oob_pa = oob_dst.wrapping_sub(0x0800_0000);
+        if (DRAM_BASE..DRAM_BASE + DRAM_LEN as u32).contains(&oob_pa) {
+            let q = oob_pa.wrapping_sub(DRAM_BASE) as usize;
+            for k in 0..(oob_len as usize).min(0x40).min(self.dram.len().saturating_sub(q)) {
+                self.dram[q + k] = spare[k];
+            }
+        }
+        // Статус канала и IRQ-статус DMA (биты 9+10 читает 0xC041B2F8).
+        self.mmio.insert(0x7000_4000, 0x4000_0000);
+        self.mmio.insert(0x7000_402C, 0x600);
+        self.mmio.insert(0x7400_202C, 0x8000_0600);
+        self.mmio.insert(0x7000_102C, 17);
+    }
+
+    #[inline]
+    pub fn trace_write_value(&mut self, addr: u32, value: u32, width: u32) {
+        let Some((lo, hi)) = self.trace_value else { return; };
+        if value >= lo && value <= hi {
+            println!("[VALW] step={} pc={:08x} addr={:08x} w={} val={:08x}",
+                     self.trace_step, self.watch_pc, addr, width, value);
+        }
+    }
+
+    /// Покомандная трассировка банков DMA (0x70004xxx), NAND (0x740020xx)
+    /// и INTC (0x700010xx) в заданном окне шагов.
+    #[inline]
+    pub fn trace_access(&mut self, addr: u32, write: bool, value: u32, width: u32) {
+        if let Some((lo, hi)) = self.trace_addr {
+            if addr >= lo && addr <= hi {
+                println!("[ADDRT] step={} pc={:08x} {} {:08x} w={} val={:08x}",
+                         self.trace_step, self.watch_pc, if write { "W" } else { "R" },
+                         addr, width, value);
+            }
+        }
+        let Some((lo, hi)) = self.trace_range else { return; };
+        if self.trace_step < lo || self.trace_step > hi { return; }
+        let bank = if (0x7000_4000..=0x7000_4FFF).contains(&addr) { "DMA" }
+            else if (0x7400_2000..=0x7400_21FF).contains(&addr) { "NAND" }
+            else if (0x7000_1000..=0x7000_103F).contains(&addr) { "INTC" }
+            else { return; };
+        println!("[MMIOT] step={} pc={:08x} {} {} {:08x} w={} val={:08x}",
+                 self.trace_step, self.watch_pc, bank,
+                 if write { "W" } else { "R" }, addr & !3, width, value);
     }
 
     #[inline]
@@ -114,6 +225,7 @@ impl Memory {
 
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
+        self.trace_access(addr, false, 0, 4);
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if self.nand.active {
                 if addr == 0x7400_2020 && self.nand.pio_remaining > 0 {
@@ -158,6 +270,12 @@ impl Memory {
 
     #[inline]
     pub fn write32(&mut self, addr: u32, value: u32) {
+        self.trace_access(addr, true, value, 4);
+        self.trace_write_value(addr, value, 4);
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            self.dma_snoop(addr, value);
+            if (addr & !3) == 0x7000_4008 { self.dma_complete(value); }
+        }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if addr == 0x7400_2020 { self.nand.on_data_write((value & 0xFF) as u8); }
             if addr == 0x7400_202C { self.nand.on_status_write(value); }
@@ -211,6 +329,7 @@ impl Memory {
 
     #[inline]
     pub fn read16(&mut self, addr: u32) -> u32 {
+        self.trace_access(addr, false, 0, 2);
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && self.nand.active && addr == 0x7400_2020 && self.nand.pio_remaining >= 2 {
             let b0 = self.nand.read(crate::nand::BASE) & 0xFF;
@@ -228,6 +347,8 @@ impl Memory {
 
     #[inline]
     pub fn write16(&mut self, addr: u32, value: u32) {
+        self.trace_access(addr, true, value, 2);
+        self.trace_write_value(addr, value, 2);
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) && addr == 0x7400_2020 {
             self.nand.on_data_write((value & 0xFF) as u8);
         }
@@ -247,6 +368,7 @@ impl Memory {
 
     #[inline]
     pub fn read8(&mut self, addr: u32) -> u32 {
+        self.trace_access(addr, false, 0, 1);
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && self.nand.active && addr == 0x7400_2020 && self.nand.pio_remaining > 0 {
             return self.nand.read(crate::nand::BASE) & 0xFF;
@@ -265,6 +387,8 @@ impl Memory {
 
     #[inline]
     pub fn write8(&mut self, addr: u32, value: u32) {
+        self.trace_access(addr, true, value, 1);
+        self.trace_write_value(addr, value, 1);
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) && addr == 0x7400_2020 {
             self.nand.on_data_write((value & 0xFF) as u8);
         }
