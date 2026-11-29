@@ -10592,3 +10592,35 @@ c0095d4c b1f0dbfb bl 0xC0147506  ; проверка paging-дескриптор�
 Итог 200M (`--boot-workarounds`): `[FW-LOG] 59`, `RE=1`, `TIMERIRQ=0`,
 `LCD 4/2/2`, `WFI=0`, aborts=0, `TASK=0 HISR=0 TIMR=0`, `TCT=0`,
 TOP HOTPC `0xC045102C`, `0xC0451038`, `0xC03E0114`.
+
+## Проверка hypothesis про нулевую запись reservoir_map (2026-11-29, от `0898237`)
+
+По уже снятому дизассемблу `0xC00DE438`:
+
+```
+c00de444 ldr r4,[r1,r0]      ; запись i массива struct+0xC+i*4
+c00de448 adds r6,r5,#0x3ea   ; резервный блок 0x3EA+i
+c00de44a cmp r4,#0
+c00de44c ble 0xc00de4b4      ; <=0 — ПРОПУСК, table[0] не пишется
+c00de464 cmp r4,r6
+c00de466 bne 0xc00de472
+c00de46e str r1,[r7,r0]      ; table[0x3EA+i] = -1
+c00de4a0 bl 0xC0124EA8       ; для 0 < r4 < 0x3EA — поиск existing
+c00de4aa str r6,[r7,r0]      ; table[found] = 0x3EA+i (remap)
+c00de4b2 str r0,[r7,r1]      ; table[0x3EA+i] = -6
+```
+
+**Ответ:** нулевая запись (`r4==0`) по `ble` пропускается; `0xC00DE438`
+не записывает `0x3EA+i` в `table[0]`. Гипотеза о штатном remap блока 0
+через нулевую запись не подтверждается дизассемблом.
+
+В том же WORKAROUND в `nand.rs` теперь отдаются **реальные** 0x300 байт
+таблицы пейджинга из `ER_FLASH_CB_PAGE1.cla` (`cla[0x2000..0x2300]`)
+по смещению `0x300` страницы BML — именно их `0xC01547CC` копирует
+в `0xCA75E834`. Это не изменило результат: `table[0]` остаётся нулевой.
+
+200M с `--boot-workarounds`: `[FW-LOG] 59`, `RE=1` (`0x4E`, шаг 876537),
+`TIMERIRQ=0`, `LCD 4/2/2`, `WFI=0`, aborts=0,
+`DRAMSCAN TASK=0 HISR=0 TIMR=0`, `TCT_Schedule=0`, minifb headless,
+TOP HOTPC `0xC03E0114:199118848`, `0xC045102C`, `0xC0451038`.
+Далее без патча `0xC9EF5B34[0]`/хука `0xC02C1C3C` пройти нельзя.
