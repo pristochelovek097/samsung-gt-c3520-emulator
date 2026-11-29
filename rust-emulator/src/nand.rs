@@ -92,6 +92,38 @@ impl NandController {
                 }
             }
         }
+        // WORKAROUND: factory BML metadata in NAND blocks 0x3EA..0x3FF is absent from .smd update images
+        // Страница BML собирается только из реальных 12 записей EFSPARTI (base 0x144).
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) && !n.efsparti.is_empty() {
+            let mut page = vec![0xFFu8; 0x800];
+            page[0..4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+            page[8..12].copy_from_slice(&0x16u32.to_le_bytes()); // 22 служебных блока 0x3EA..0x3FF
+            for i in 0..22u32 {
+                let v = (0u32).wrapping_sub(0x3EA + i);
+                page[0x0C + (i as usize)*4..0x10 + (i as usize)*4].copy_from_slice(&v.to_le_bytes());
+            }
+            // Карта всех 12 разделов из EFSPARTI: start/used/alloc.
+            for (i, &(start, used, packed)) in n.efsparti.iter().enumerate() {
+                let o = 0x80 + i*0x10;
+                page[o..o+4].copy_from_slice(&start.to_le_bytes());
+                page[o+4..o+8].copy_from_slice(&used.to_le_bytes());
+                page[o+8..o+12].copy_from_slice(&packed.to_le_bytes());
+            }
+            // Paging-дескриптор (0x300) — из первой записи EFSPARTI.
+            let (start, used, _) = n.efsparti[0];
+            for &o in &[0x300usize, 0x304] {
+                page[o..o+4].copy_from_slice(&(start.wrapping_shl(17)).to_le_bytes());
+            }
+            page[0x308..0x30C].copy_from_slice(&(n.efsparti.len() as u32).to_le_bytes());
+            page[0x30C..0x310].copy_from_slice(&(used.wrapping_shl(17)).to_le_bytes());
+            page[0x64..0x68].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+            page[0x60] = 0; // байт контрольной суммы сначала обнуляется
+            let sum: u32 = page[..0x68].iter().map(|&x| x as u32).sum();
+            page[0x60] = (0u32).wrapping_sub(sum) as u8;
+            for blk in 0x3EAu32..=0x3FFu32 {
+                n.add(blk.wrapping_shl(0x11), page.clone());
+            }
+        }
         n.add(0x000000, block0);
         n.add(0x020000, load_cla(&bin, "C3520XELaFleur.bmp", 0x20000));
         n.add_cla(0x040000, load_raw(&bin, "C3520XELaFleur.bootlcdact", 0x20000));
