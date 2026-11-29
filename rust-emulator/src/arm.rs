@@ -797,7 +797,10 @@ impl<'a> Arm<'a> {
                     self.set_nz(res); self.set_c(self.shifter_carry != 0); self.r[rd as usize] = res;
                     return;
                 }
-                9 => { let res = self.alu(3, a, b, true); self.set_nz(res); self.r[rd as usize] = res; return; }
+                // RSBS Rd, Rm, #0: операнд-назначение НЕ участвует в вычитании.
+                // Было `alu(3, a, b)` → Rm - Rd, из-за чего 0xC00DE392 получало
+                // ложное значение и падало с Report_Error(0xAC).
+                9 => { let res = self.alu(3, 0, b, true); self.set_nz(res); self.r[rd as usize] = res; return; }
                 13 => { let res = a.wrapping_mul(b); self.r[rd as usize] = res; self.set_nz(res); return; }
                 15 => { let res = !b; self.set_nz(res); self.r[rd as usize] = res; return; }
                 _ => {}

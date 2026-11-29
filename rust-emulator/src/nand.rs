@@ -97,8 +97,8 @@ impl NandController {
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) && !n.efsparti.is_empty() {
             let mut page = vec![0xFFu8; 0x800];
             page[0..4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
-            page[8..12].copy_from_slice(&0x16u32.to_le_bytes()); // 22 служебных блока 0x3EA..0x3FF
-            for i in 0..22u32 {
+            page[8..12].copy_from_slice(&0x15u32.to_le_bytes()); // 21 запись карты; байт 0x60 — контрольная сумма
+            for i in 0..21u32 {
                 let v = (0u32).wrapping_sub(0x3EA + i);
                 page[0x0C + (i as usize)*4..0x10 + (i as usize)*4].copy_from_slice(&v.to_le_bytes());
             }
