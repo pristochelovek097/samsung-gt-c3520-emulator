@@ -10193,3 +10193,97 @@ step=876624 pc=c0391e58 r0=0 r1=c9ef6b40 r2=800 r3=c9b64b40; [sp]=ff000040
 Все изменения в `memory.rs` находятся под `WORKAROUNDS` и на этот прогон не
 влияют. Диагностика `--mmio-trace=LO:HI`, `--valtrace=LO:HI`, `--addrtrace=LO:HI`
 тоже работает только по флагам.
+
+## EFSPARTI: реальная причина нулевой таблицы и отказ от синтетики (2026-11-29, от `ee9fc09`)
+
+### Что пишет в `0xC9EF5B34` (трасса `--addrtrace=c1ef5b30:c1ef5b80`, шаги 825000..876656)
+
+```
+827588 c0443fc0 W c1ef5b30 = 01020304   ; запись структуры
+828422..828459 c03651e6 reading c1ef5b30..33 (сумма 0x68 байт)
+847994 c045102c W c1ef5b34..c1ef5b40 = 0
+847995 c0451030 W c1ef5b44..c1ef5b50 = 0
+847998/847999/848002 W c1ef5b54..c1ef5b80 = 0
+848691 c0124e9e R c1ef5b38 → 0; 848701 c00de3ea W c1ef5b38 = 0
+```
+
+`0xC045102C/30` — цикл `str r4,[r1,r0]` с `r4=0` (обнуление структуры).
+Единственные записи не-нуля в таблицу — `0xC00605D6` (`-3`) и
+`0xC006061A`/`0xC0060634` (`-1`/`-2`) для выбранных блоков `0x3EA..0x3FF`;
+`[0]` прошивка сама обнуляет на шаге 847994.
+
+### Дизассембл `0xC01547A0..0xC0154840` (Thumb)
+
+```
+c01547cc f7b5       push {r0,r1,r2,r4,r5,r6,r7,lr}
+c01547ce 1400       movs r4,r2            ; длина
+c01547d0 4505       lsls r5,r0,#0x15
+c01547d2 6d0d       lsrs r5,r5,#0x15      ; смещение в блоке (r0 & 0x7FF)
+c01547d4 0121       movs r1,#1
+c01547d6 c902       lsls r1,r1,#0xb
+c01547d8 491b       subs r1,r1,r5         ; 0x800 - offset
+c01547da c70a       lsrs r7,r0,#0xb
+c01547dc ff02       lsls r7,r7,#0xb       ; выровненный адрес NAND
+c01547e8 3800       movs r0,r7
+c01547ea 6df127fa   bl 0xC02C1C3C         ; трансляция блока через таблицу
+c01547ee 0100       movs r1,r0
+c01547f2 0d48       ldr r0,[pc]           ; 0xC9EF6B40
+c01547f6 ecf098ee   blx 0xC0241528        ; READ 0x800
+c0154804 0848       ldr r0,[pc]           ; 0xC9EF6B40
+c0154806 4119       adds r1,r0,r5
+c015480c fcf2f8ea   blx 0xC0450E00        ; копирование в paging-таблицу
+```
+
+`0xC02C1C3C`: `r1 = addr>>17`, `r2 = addr&0x1FFFF`,
+`r1 = [0xC9EF5B34 + r1*4]`, результат `(r1<<17)+r2`. При `[0]==0` → `src=0`,
+дальше `0xC0A87F00` получает `r1=0` вместо `0x12` → `0x4E/length error`.
+
+### Реальные байты в `*.smd`
+
+`C3520XFLJ1_C352WOXELJ1.smd` = `0x3CD8800` = `SMDHEAD0(0x120)` + 30208
+страниц по `0x800+0x40` = ровно **472 блока**. EFSPARTI:
+`0x134` magic, `0x13C` count=12, записи по `0x20` **с `0x144`**:
+
+```
+0x144 BootNand start=0   used=1    alloc=1
+0x164 IMAGE    start=1   used=1    alloc=1
+0x184 LCDACT   start=2   used=1    alloc=1
+0x1A4 ROOT     start=3   used=1    alloc=1
+0x1C4 MAIN     start=4   used=0x57 alloc=0x60
+0x1E4 DSP      start=0x64 used=3    alloc=3
+0x204 PAGE     start=0x67 used=0x23 alloc=0x30
+0x224 DATA_RW  start=0x97 used=2    alloc=2
+0x244 'a'      start=0x99 used=0x10A alloc=0x162
+0x264 'b'      start=0x1FB used=0x2E alloc=0xA8
+0x284 'c'      start=0x2A3 used=0x1B alloc=0xCD
+0x2A4 'd'      start=0x370 used=2    alloc=0x50
+                       итого used = 0x1D8 = 472
+```
+
+**Реальная ошибка:** `nand.rs` читал записи с `0x13C`, то есть `start` из
+`0x14C` и `count` из `0x150` — там `0xFFFFFFFF`; все 12 записей отбрасывались,
+`efsparti` был пуст, и `read_image()` падала на `sparse`-заглушки.
+Исправлено: база `0x144`, поля `+0x10/+0x14/+0x18`, `packed += used`.
+
+Проверка всех файлов (`*.smd`, `*.cla`, bootloader, `.bin`) на структуру
+`[0]=[0x64]=0x01020304`, `[8]∈1..0x16`, `sum(0x68)==0` (код `0xC007A528`
+и `0xC03651E0`) не нашла **ни одного** вхождению: служебные блоки
+`0x3EA..0x3FF` физически отсутствуют в дампе (в хвосте `.smd` — `0xFF`).
+Поэтому синтетические блоки `0x3EA..0x3FF` удалены полностью.
+
+### Результат честного прогона 200M (`--boot-workarounds`)
+
+```
+[FW-LOG] 17 сообщений: "Abnormal termination" (759423), mgrpaging0init.c (844392),
+         хвост дампера (846792..851204)
+[DUMP] step=844395 pc=c0457084 lr=c0060139 r2=00000084 'mgrpaging0init.c'
+[RE] count=1  [TIMERIRQ] 0  [LCD] 4/2/2  [WFI] 0, aborts=0
+[DRAMSCAN] TASK=0 HISR=0 TIMR=0; TCT_Schedule=0; minifb headless
+[HOTPC] c03e0114:199M ...
+```
+
+Вывод: исправление EFSPARTI честное, но предыдущий «проход 0x84» в
+`ee9fc09` держался **исключительно на синтетических NAND-блоках**. После их
+удаления ошибка `0x84` возвращается: реальных байт для блоков `0x3EA..0x3FF`
+в доступных образах нет. Дальнейшее «прохождение» потребовало бы поддельных
+данных — что запрещено, поэтому честно фиксируется как барьер.

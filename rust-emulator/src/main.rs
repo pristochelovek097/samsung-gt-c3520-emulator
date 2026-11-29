@@ -135,7 +135,7 @@ fn main() {
     let val_window = args.iter().find_map(|a| {
         let v = a.strip_prefix("--valtrace=")?;
         let mut p = v.split(':');
-        let parse = |s: &str| s.parse::<u32>().unwrap_or_else(|_| parse_u32(s));
+        let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
         Some((parse(p.next()?), parse(p.next()?)))
     });
     let addr_window = args.iter().find_map(|a| {

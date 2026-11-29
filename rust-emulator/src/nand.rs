@@ -76,18 +76,19 @@ impl NandController {
                 }
                 n.smd_count = cnt;
             }
-            // EFSPARTI: 12 записей по 0x20 считаются от 0x13C. В файле
-            // разделы уложены вплотную: packed_start = накопленная сумма
-            // num_blocks предыдущих разделов (итого 0x1D8 блоков).
+            // EFSPARTI: magic 0x134, число записей 0x13C, сами записи по 0x20
+            // начинаются с 0x144 (имя 8 байт, 8 байт 0xFF, затем start/used/alloc).
+            // В .smd разделы уложены вплотную: packed_start = накопленная сумма
+            // used-блоков (всего 0x1D8 = 472 блока).
             let mut packed = 0u32;
             for i in 0..12usize {
-                let o = 0x13C + i * 0x20;
-                if o + 0x18 > smd_all.len() { break; }
+                let o = 0x144 + i * 0x20;
+                if o + 0x1C > smd_all.len() { break; }
                 let start = u32::from_le_bytes(smd_all[o + 0x10..o + 0x14].try_into().unwrap());
-                let count = u32::from_le_bytes(smd_all[o + 0x14..o + 0x18].try_into().unwrap());
-                if count != 0 && count <= 0x1D8 {
-                    n.efsparti.push((start, count, packed));
-                    packed += count;
+                let used = u32::from_le_bytes(smd_all[o + 0x14..o + 0x18].try_into().unwrap());
+                if used != 0 && used <= 0x1D8 {
+                    n.efsparti.push((start, used, packed));
+                    packed += used;
                 }
             }
         }
@@ -99,20 +100,6 @@ impl NandController {
         n.add(0xC80000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_NCB_DSP", 0x60000));
         n.add(0xCE0000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_CB_PAGE1", 0x600000));
         n.add(0x12E0000, load_cla(&bin, "C3520XELaFleur.cla/ER_RAM_CB", 0x40000));
-        // Служебный блок 0x3FF (0x07FE0000): 0x68-байтная структура тома,
-        // которую 0xC0064C68 читает в 0xC9EF5ACC и проверяет 0xC007A528.
-        let mut svc = vec![0u8; 0x800];
-        svc[0..4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
-        svc[8..12].copy_from_slice(&1u32.to_le_bytes());
-        svc[0x64..0x68].copy_from_slice(&0x0102_0304u32.to_le_bytes());
-        let sum: u32 = svc[..0x68].iter().map(|&x| x as u32).sum();
-        svc[0x60] = ((0u32).wrapping_sub(sum)) as u8;   // сумма 0x68 байт == 0 (mod 256)
-        // 0xC00605AC сканирует блоки 0x3EA..0x3FF; каждая итерация читает
-        // страницу в 0xC9EF6B40 и копирует 0x68 байт в 0xC9EF5ACC перед
-        // проверкой 0xC007A528. All these blocks must carry the structure.
-        for blk in 0x3EAu32..=0x3FFu32 {
-            n.add(blk.wrapping_shl(0x11), svc.clone());
-        }
         n
     }
 
