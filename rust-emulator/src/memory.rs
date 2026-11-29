@@ -84,7 +84,10 @@ impl Memory {
         // Адреса в Memory — физические (VA 0xC9xxxxxx → PA 0xC1xxxxxx).
         if !(0xC100_0000..0xC300_0000).contains(&addr) { return; }
         let desc = addr.wrapping_sub(0x14);
-        let src = block.wrapping_shl(17);
+        // Маленькие значения (+0x14) — физические адреса NAND разделов
+        // (0x20000..0x1320000). Зарезервированные блоки BML кодируются
+        // как block<<16 (0x3EA0000 и т.п.).
+        let src = if value < 0x200_0000 { value } else { block.wrapping_shl(17) };
         self.dma_request = Some((desc, src));
     }
 

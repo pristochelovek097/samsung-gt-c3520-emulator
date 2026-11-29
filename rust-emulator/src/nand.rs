@@ -198,6 +198,13 @@ impl NandController {
     }
 
     pub fn read_image(&self, addr: u32) -> u8 {
+        // Сырые страницы NAND из дампа .smd имеют приоритет над
+        // распакованными .cla: demand-paging разбирает заголовки страниц.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(p) = self.smd_page(addr) {
+                return self.smd_pages[p][(addr % 0x800) as usize];
+            }
+        }
         // Разделы с готовым упакованным образом .cla имеют приоритет
         // над сжатыми страницами .smd.
         for &(o, len) in &self.cla_ranges {
