@@ -10624,3 +10624,39 @@ c00de4b2 str r0,[r7,r1]      ; table[0x3EA+i] = -6
 `DRAMSCAN TASK=0 HISR=0 TIMR=0`, `TCT_Schedule=0`, minifb headless,
 TOP HOTPC `0xC03E0114:199118848`, `0xC045102C`, `0xC0451038`.
 Далее без патча `0xC9EF5B34[0]`/хука `0xC02C1C3C` пройти нельзя.
+
+## Дизассембл `0xC0A87F00..0xC0A87FC0` и природа `0x4E` (2026-11-29, от `31b7f3d`)
+
+```
+c0a87f00 04e02de5 str   lr,[sp,#-4]!
+c0a87f04 6cd04de2 sub   sp,sp,#0x6c
+c0a87f08 02e0a0e1 mov   lr,r2          ; len
+c0a87f0c 2c208de2 add   r2,sp,#0x2c
+c0a87f10 1fc0c2e3 bic   ip,r2,#0x1f
+c0a87f14 20309fe5 ldr   r3,[pc]        ; 0xe49df004
+c0a87f18 2a20a0e3 mov   r2,#0x2a
+c0a87f1c f020cde1 strd  r2,r3,[sp]     ; stack args: 0x2A, ...
+c0a87f20 0c30a0e1 mov   r3,ip
+c0a87f24 0e20a0e1 mov   r2,lr          ; len = 0x800
+c0a87f28 0a3700eb bl    0xC0A95B58     ; (r0=dst, r1=src, r2=len, r3=ip)
+c0a87f2c 000ca0e1 lsl   r0,r0,#0x18
+c0a87f30 400ca0e1 asr   r0,r0,#0x18
+c0a87f34/38 add sp,#0x6c; pop {pc}
+```
+
+Проверки `src=0` в самой `0xC0A87F00` **нет** — она лишь передаёт `r1=src`
+в `0xC0A95B58`. При `src=0` (`0x300>>11 = 0`) `0xC0A95B58` не принимает
+ветку `cmp r1,#0x2A`, поэтому READ PAGE выполняется с нулевым номером блока,
+а `0xC0095D4C → 0xC0147506` не находит валидного paging-дескриптора в
+`0xCA75E834`: цикл `0xC0147558..0xC0147564` читает до 32 записей по
+`struct+0x2E8 - i*0x18` и вызывает `0xC016FF10`/`0xC016FEEC`. Ошибка
+`0x4E` печатается `0xC0355A80` с `r1=0x3D4000B6`.
+
+Ни поле заголовка BML `0xC9EF5ACC`, ни границы разделов напрямую не
+запрещают чтение блока 0: rejects идёт из-за `table[0]=0`, который прошивка
+обнулила самой и который `reservoir_map` не заполняют. Поэтому исправления
+поля в BML-странице не требуется и не помогло бы.
+
+Итог 200M (`--boot-workarounds`): `[FW-LOG] 59`, `RE=1`, `TIMERIRQ=0`,
+`LCD 4/2/2`, `WFI=0`, aborts=0, `TASK=0 HISR=0 TIMR=0`, `TCT=0`,
+HOTPC `0xC03E0114`, `0xC045102C`, `0xC0451038`.
