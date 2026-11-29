@@ -10878,3 +10878,201 @@ LDRH/STRH привела к регрессии (вернулся `0x84` на ш�
 Итог 200M с `--boot-workarounds` (без STRD): `[FW-LOG] 59`, `RE=1` (`0x4E`,
 шаг 876539), `TIMERIRQ=0`, `LCD 4/2/2`, `WFI=0`, aborts=0, `TASK=0 HISR=0 TIMR=0`,
 `TCT_Schedule=0`, HOTPC `0xC03E0114`, `0xC045102C`, `0xC005D252`.
+
+## LDRD/STRD исправлены — 0x4E (length error) устранён (2026-11-29)
+
+### 1. Построчный дизассембл `0xC0A95B58..0xC0A95C10` (ARM)
+
+```
+c0a95b58 e92d4fff  push {r0-r9,sl,fp,lr}
+c0a95b5c e24dd02c  sub  sp, sp, #0x2c
+c0a95b60 e59d1060  ldr  r1, [sp, #0x60]
+c0a95b64 e1a0a000  mov  sl, r0
+c0a95b68 e1a09003  mov  r9, r3
+c0a95b6c e1a08002  mov  r8, r2
+c0a95b70 e59fb228  ldr  fp, [pc, #0x228]      ; fp = *(0xC0A95DA0)
+c0a95b74 e5db000a  ldrb r0, [fp, #0xa]
+c0a95b78 e3500005  cmp  r0, #5
+c0a95b7c 0a000016  beq  0xC0A95BDC
+c0a95b80 e351002a  cmp  r1, #0x2a
+c0a95b84 0a000004  beq  0xC0A95B9C
+c0a95b88 e3a05001  mov  r5, #1
+c0a95b8c e3a04004  mov  r4, #4
+c0a95b90 e3a07010  mov  r7, #0x10
+c0a95b94 e2896001  add  r6, r9, #1
+c0a95b98 ea000009  b    0xC0A95BC4
+c0a95b9c e3a05000  mov  r5, #0
+c0a95ba0 e3a04008  mov  r4, #8
+c0a95ba4 e59d0030  ldr  r0, [sp, #0x30]
+c0a95ba8 e3500802  cmp  r0, #0x20000
+c0a95bac 2a000002  bcs  0xC0A95BBC
+c0a95bb0 e3a07003  mov  r7, #3
+c0a95bb4 e2896008  add  r6, r9, #8
+c0a95bb8 ea000001  b    0xC0A95BC4
+c0a95bbc e3a07004  mov  r7, #4
+c0a95bc0 e2896020  add  r6, r9, #0x20
+c0a95bc4 e5db0009  ldrb r0, [fp, #9]
+c0a95bc8 e3500002  cmp  r0, #2
+c0a95bcc 1a000003  bne  0xC0A95BE0
+c0a95bd0 e3a05002  mov  r5, #2
+c0a95bd4 e3a04004  mov  r4, #4
+c0a95bd8 ea000000  b    0xC0A95BE0
+c0a95bdc e3a05005  mov  r5, #5
+c0a95be0 e1a00005  mov  r0, r5
+c0a95be4 fae798ad  blx  0xC047BEA0
+c0a95be8 e59f11b4  ldr  r1, [pc, #0x1b4]
+c0a95bec e3580b02  cmp  r8, #0x800
+c0a95bf0 e3a00001  mov  r0, #1
+c0a95bf4 1a000025  bne  0xC0A95C90
+c0a95bf8 e5c10001  strb r0, [r1, #1]
+c0a95bfc e2811020  add  r1, r1, #0x20
+c0a95c00 e5910040  ldr  r0, [r1, #0x40]
+c0a95c04 e3500000  cmp  r0, #0
+c0a95c08 1a000010  bne  0xC0A95C50
+c0a95c0c e59d3064  ldr  r3, [sp, #0x64]
+c0a95c10 e3a02040  mov  r2, #0x40
+c0a95c14 e1cd20f0  strd r2, r3, [sp]          ; <-- 64-битная запись {r2,r3}
+c0a95c18 e59d0030  ldr  r0, [sp, #0x30]
+c0a95c1c e1a03009  mov  r3, r9
+```
+
+`0xC0391E58` (`BML_READ`) — Thumb:
+
+```
+c0391e5e 88f8  ldrh r0, [r7, #4]   ; 0x0800
+c0391e66 4290  cmp  r0, r2         ; r0=0x800 == r2
+c0391e6a 88b8  ldrh r0, [r7, #6]   ; 0x0040 (OOB length)
+c0391e6c 42a8  cmp  r0, r5         ; r0=0x40, r5=?
+c0391e70 d004  beq  0xC0391E7C     ; проход только при r5 == 0x40
+c0391e72 ...
+```
+
+### 2. Трасса регистров (шаг 765303, до фикса было бы 0xFF000040)
+
+Перед `0xC0A95C14`: `r0=0`, `r1=0xC9EF73C0`, `r2=0x00000040`,
+`r3=0x12345678` (канарейка стека), `r5=2`, `lr=0xC047BEC9`, `sp=0xC9B64AB8`.
+Сразу после `STRD`, на `0xC0391E6C`: `r0=0x00000040`, `r2=0x00000800`,
+**`r5=0x00000040`** → `beq` проходит. Значение воспроизводится на каждом
+цикле BML_READ: шаги 765303/768812/772321/…/839008.
+
+(Уточнение к предыдущей записи: `r3` в этой точке — `0x12345678`, а не
+`0xC0382943`; старшие байты `0xFF` появлялись из незаписанной половины слова,
+а не из `r3`.)
+
+### 3. Первопричина и исправление
+
+В `arm.rs` не было декодера ARM `LDRD/STRD`. Эти инструкции ошибочно попадали
+в ветку `LDRH/STRH/LDRSB/LDRSH`, т.к. её маска `(insn & 0x0E00_0090)==0x90`
+совпадает и с `bits7:4 = 1101/1111`:
+
+* `e1cd20f0 strd r2,r3,[sp]` трактовался как `STRH` (signed=1,half=1,L=0):
+  писалась только младшая половина `r2=0x40`, старшие 2 байта стека оставались
+  `0xFF00` → слово `0xFF000040` → `cmp r0,r5` не проходил → `Report_Error(0x4E)`.
+* `e1cd00d0 ldrd r0,r1,[sp]` трактовался как `LDRSB` (только `r0`).
+
+Правильный decode (ARM ARM, extra load/store, doubleword):
+`bits27-25=000`, `bit22=1`, `bit20=0`, `bits7:4=1101 (LDRD)/1111 (STRD)`,
+`bit5` — это L (0=load, 1=store), `Rt2=Rt+1`, смещение непосредственное.
+Проверка добавлена **до** ветки halfword:
+
+```rust
+if (insn & 0x0E50_00D0) == 0x0040_00D0 {
+    // P/U/W, L = !bit5, imm = (bits11:8<<4)|bits3:0, Rt2=Rt+1
+    // load: r[Rt]=[addr], r[Rt+1]=[addr+4]
+    // store: [addr]=r[Rt], [addr+4]=[Rt+1]
+    // writeback при (!P)||(P&&W)
+}
+```
+
+Это исправление семантики инструкции CPU, не RAM-патч и не PC-хук.
+Затронуты `rust-emulator/src/arm.rs` (decode) и
+`rust-emulator/src/memory.rs`/`main.rs` (модель таймера, см. ниже).
+
+### 4. Следующий барьер после корректного LDRD: таймер `0x70017040`
+
+После фикса `LDRD` заработала штатная задержка `0xC002C94C` →
+`0xC002B510` (`ldrd r2,[0x70017040]; strd r2,[r1]`). При нулевом таймере
+busy-wait `cmp r1,r5; cmpeq r0,r2; bcc` никогда не завершается (шаг ~27k,
+3-инструкционный цикл `0xC002C978/C984/B518`). Добавлена модель штатного
+64-битного свободнобегущего счётчика `0x70017040/0x70017044` в уже
+существующей ветке `WORKAROUNDS` в `Memory::read32` (значение = номер
+инструкции). Это модель периферии, а не патч памяти.
+
+### 5. Итог прогона 200M (`--from-main --boot-workarounds --trace-mmio`)
+
+`[FW-LOG]` — 17 новых:
+
+```
+step=758835 pc=c0402512 "Abnormal termination"
+step=842409 pc=c0060134 "mgrpaging0init.c"
+step=844809 pc=c0450ed8 "aging0init.c"
+step=844817 pc=c0450ed8 "g0init.c"
+step=844825 pc=c0450ed8 "it.c"
+step=844915 pc=c04571e4 "0x%08x.txt"
+step=844962 pc=c046b864 "x%08x.txt"
+step=844980 pc=c046b864 "%08x.txt"
+step=844998 pc=c046b864 "08x.txt"
+step=845065 pc=c046b864 "8x.txt"
+step=845086 pc=c046b864 "x.txt"
+step=845115 pc=c046b864 ".txt"
+step=845175 pc=c08a3788 "0123456789ABCDEF"
+step=845178 pc=c08a378e "0123456789abcdef"
+step=847022 pc=c01fee0e "DRV_Internal_dev_version"
+step=849191 pc=c0aa4294 "[O8`aH"
+step=849221 pc=c0aa4294 ")hHe"
+```
+
+Статусы: `RE=1` (новый, см. п.6; прежний `0x4E` устранён),
+`TIMERIRQ=0`, `LCD commands=4 pixels=2 frames=2`, `SYSOPEN=3`, `FIFO n=30`,
+`WFI=0`, `data_abort=0`, `prefetch_abort=0`, `DISPATCH step=27272`,
+`os_init=false`, `MIPS≈13.97`.
+
+`TOP HOTPC`:
+
+```
+c03e0114:199151616 c045102c:122880 c0451034:98304 c0451038:81920
+c0451030:53248 c005d236:20480 c005d252:16384 c005d248:16384
+c005d228:16384 c005d238:16384 c005d230:16384 c005d24a:16384
+c005d25a:12288 c005d222:12288 c0419d66:8192
+```
+
+`DRAMSCAN`: `TASK=0 HISR=0 TIMR=0`; `TCT_Schedule calls=0`,
+`idle 0xC002B52A hits=1`.
+
+### 6. Новое узкое место (после `mgrpaging0init.c`)
+
+На шаге 845571 вызывается `Report_Error` (`0xC036AB2C`) с
+`r0=1 (severity)`, `r1=0xF4`, `r2=0`, `r3=0` из `0xC046426C`;
+далее код доходит до штатного self-loop `0xC03E0114` (`e7fe b .`):
+
+```
+c036ab2c b5ff        push {r0-r7,lr}
+c036ab2e b08b        sub  sp, #0x2c
+c036ab30 9f14        ldr  r7, [sp, #0x50]
+c036ab32 0015        movs r5, r2
+c036ab34 0004        movs r4, r0        ; severity
+c036ab36 001e        movs r6, r3
+c036ab44 483d        ldr  r0, [pc, #0xf4] ; глобальный блок ошибки
+c036ab46 6004        str  r4, [r0, #0]
+c036ab52 2c01        cmp  r4, #1
+c036ab54 d00c        beq  0xC036AB70     ; severity==1 → ветка fatal
+...
+c03e0108 2002        movs r0, #2
+c03e010a 6060        str  r0, [r4, #4]
+c03e010c 2001        movs r0, #1
+c03e010e 6020        str  r0, [r4, #0]
+c03e0110 4805        ldr  r0, [pc, #20]
+c03e0112 60e0        str  r0, [r4, #12]
+c03e0114 e7fe        b.n  0xC03E0114     ; <-- останов
+```
+
+### 7. Вывод
+
+* `0xFF000040` и `Report_Error(0x4E)` в `BML_READ` **устранены**: `r5=0x40`,
+  `cmp` на `0xC0391E6C` проходит.
+* Прошивка прошла `mgrpaging0init.c` (шаг 842409) и драйверы
+  (`DRV_Internal_dev_version`, шаг 847022).
+* Следующий барьер — `Report_Error(severity=1, arg=0xF4)` на шаге 845571
+  с последующим self-loop `0xC03E0114`, а не `BML_READ`. Требуется разбор
+  вызывающего `0xC046426C`/`0xC046423C` (fatal-обработчик) и файла
+  `mgrpaging0init.c`; `TCT_Schedule` пока не достигнут.

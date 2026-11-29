@@ -41,6 +41,8 @@ pub struct Memory {
     /// (адрес дескриптора в SDRAM, физический адрес NAND)
     pub dma_request: Option<(u32, u32)>,
     pub uart_tx: Vec<u8>,
+    /// Свободно бегущий тактовый счётчик для моделей периферии (таймер 0x70017040).
+    pub clock: u64,
 }
 
 impl Memory {
@@ -59,7 +61,7 @@ impl Memory {
             text_readonly: false,
             pt_watch_enabled: false, pt_writes: Vec::new(), fifo_bytes: Vec::new(), pmu_writes: Vec::new(),
             trace_range: None, trace_step: 0, trace_value: None, trace_addr: None,
-            dma_request: None, uart_tx: Vec::new(),
+            dma_request: None, uart_tx: Vec::new(), clock: 0,
         }
     }
 
@@ -231,6 +233,15 @@ impl Memory {
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && (0x8000_0000..0x8000_1000).contains(&addr) && (addr & 0xFF) == 0x14 { return 0x60; }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            // PNX4910 64-битный свободнобегущий таймер. Прошивка читает его
+            // парой LDRD (0xC002B510 → 0xC002C94C busy-wait). Без хода счётчика
+            // корректный LDRD навсегда зависает в цикле ожидания дедлайна.
+            // Это модель штатного регистра, не RAM-патч и не PC-хук.
+            match addr & !3 {
+                0x7001_7040 => return self.clock as u32,
+                0x7001_7044 => return (self.clock >> 32) as u32,
+                _ => {}
+            }
             if self.nand.active {
                 if addr == 0x7400_2020 && self.nand.pio_remaining > 0 {
                     let v = self.nand.read(crate::nand::BASE) & 0xFF;

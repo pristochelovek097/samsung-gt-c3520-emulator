@@ -456,6 +456,37 @@ impl<'a> Arm<'a> {
             println!("{:08x}: {:08x}", addr, insn);
         }
 
+        // LDRD/STRD (ARMv5TE doubleword): bits 27-25=000, bit22=1, bit20=0,
+        // bits7:4=1101 (LDRD) / 1111 (STRD); для doubleword бит5 — это L
+        // (0=чтение, 1=запись), Rt2 = Rt+1, смещение только непосредственное.
+        // ВАЖНО: этот decode обязан идти ДО ветки LDRH/STRH/LDRSB/LDRSH ниже —
+        // её маска 0x90 совпадает и с LDRD/STRD, из-за чего STRD ранее
+        // исполнялся как 16-битная запись: старшая половина слова не писалась,
+        // в стеке оставались 0xFF → аргумент 0xFF000040 и Report_Error(0x4E).
+        if (insn & 0x0E50_00D0) == 0x0040_00D0 {
+            let p = bit(insn, 24); let u = bit(insn, 23); let w = bit(insn, 21);
+            let load = !bit(insn, 5);
+            let rn = (insn >> 16) & 0xF; let rt = (insn >> 12) & 0xF;
+            let rt2 = (rt + 1) & 0xF;
+            let mut offset = (((insn >> 8) & 0xF) << 4) | (insn & 0xF);
+            if !u { offset = offset.wrapping_neg(); }
+            let base = self.read_reg(rn);
+            let address = if p { base.wrapping_add(offset) } else { base };
+            if load {
+                let v0 = self.rd32(address);
+                let v1 = self.rd32(address.wrapping_add(4));
+                self.write_reg(rt, v0);
+                self.write_reg(rt2, v1);
+            } else {
+                let v0 = self.read_reg(rt);
+                let v1 = self.read_reg(rt2);
+                self.wr32(address, v0);
+                self.wr32(address.wrapping_add(4), v1);
+            }
+            if !p || w { self.write_reg(rn, base.wrapping_add(offset)); }
+            return;
+        }
+
         // LDRH/STRH/LDRSB/LDRSH (bits 27-25=000)
         if bits == 0 && (insn & 0x0E00_0090) == 0x0000_0090 && (insn & 0x60) != 0 {
             let p = bit(insn, 24); let u = bit(insn, 23); let i = bit(insn, 22);

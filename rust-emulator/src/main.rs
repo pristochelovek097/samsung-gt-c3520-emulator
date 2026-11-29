@@ -284,6 +284,7 @@ fn main() {
         let pc = cpu.r[15];
         cpu.mem.watch_pc = pc;
         cpu.mem.trace_step = i;
+        cpu.mem.clock = i as u64;
         // WORKAROUND: простите за костыль, без него table[0] остаётся 0 и эмуляция застревает на шаге 876537
         if from_main && workarounds && i > 876_400 {
             let p = cpu.va2pa(0xC9EF_5B34);
