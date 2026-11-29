@@ -40,6 +40,7 @@ pub struct Memory {
     /// DMA-контроллер (0x70004xxx): дескриптор запроса, найденный на шине.
     /// (адрес дескриптора в SDRAM, физический адрес NAND)
     pub dma_request: Option<(u32, u32)>,
+    pub uart_tx: Vec<u8>,
 }
 
 impl Memory {
@@ -58,7 +59,7 @@ impl Memory {
             text_readonly: false,
             pt_watch_enabled: false, pt_writes: Vec::new(), fifo_bytes: Vec::new(), pmu_writes: Vec::new(),
             trace_range: None, trace_step: 0, trace_value: None, trace_addr: None,
-            dma_request: None,
+            dma_request: None, uart_tx: Vec::new(),
         }
     }
 
@@ -226,6 +227,9 @@ impl Memory {
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
         self.trace_access(addr, false, 0, 4);
+        // LSR UART: TX FIFO пуст, передатчик готов — прошивка не висит.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (0x8000_0000..0x8000_1000).contains(&addr) && (addr & 0xFF) == 0x14 { return 0x60; }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if self.nand.active {
                 if addr == 0x7400_2020 && self.nand.pio_remaining > 0 {
@@ -388,6 +392,17 @@ impl Memory {
     #[inline]
     pub fn write8(&mut self, addr: u32, value: u32) {
         self.trace_access(addr, true, value, 1);
+        // Честная модель UART TX (PNX4910, окно 0x80000000): байт в TX FIFO.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (0x8000_0000..0x8000_1000).contains(&addr) && (addr & 0xFF) == 0 {
+            let c = value as u8;
+            self.uart_tx.push(c);
+            if c == b'\n' || self.uart_tx.len() >= 120 {
+                let line = String::from_utf8_lossy(&self.uart_tx);
+                println!("[UART] {}", line.trim_end());
+                self.uart_tx.clear();
+            }
+        }
         self.trace_write_value(addr, value, 1);
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) && addr == 0x7400_2020 {
             self.nand.on_data_write((value & 0xFF) as u8);

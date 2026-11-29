@@ -141,7 +141,7 @@ fn main() {
     let addr_window = args.iter().find_map(|a| {
         let v = a.strip_prefix("--addrtrace=")?;
         let mut p = v.split(':');
-        let parse = |s: &str| s.trim_start_matches("0x").parse::<u32>().unwrap_or_else(|_| u32::from_str_radix(s, 16).unwrap_or(0));
+        let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
         Some((parse(p.next()?), parse(p.next()?)))
     });
     let workarounds = args.iter().any(|a| a == "--boot-workarounds")
