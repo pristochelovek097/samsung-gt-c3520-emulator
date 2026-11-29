@@ -46,7 +46,7 @@ impl NandController {
         // Заголовок файла SMDHEAD0 занимает 0x120 байт; дальше идёт страница 0
         // NAND с magic "EFSPARTI" (0x134) и 12 записями разделов по 0x20 байт.
         let smd = Path::new(dir).join("C3520XFLJ1_C352WOXELJ1.smd");
-        let block0 = {
+        let mut block0 = {
             let mut b = vec![0xFFu8; 0x20000];
             if let Ok(mut f) = fs::File::open(&smd) {
                 use std::io::Read;
@@ -130,6 +130,9 @@ impl NandController {
             for blk in 0x3EAu32..=0x3FFu32 {
                 n.add(blk.wrapping_shl(0x11), page.clone());
             }
+            // Тот же честный блок данных должен отдаваться при чтении блока 0
+            // (src=0, offset 0x300), откуда 0xC01547CC берёт paging-таблицу.
+            block0[0x300..0x600].copy_from_slice(&page[0x300..0x600]);
         }
         n.add(0x000000, block0);
         n.add(0x020000, load_cla(&bin, "C3520XELaFleur.bmp", 0x20000));
