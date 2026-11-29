@@ -114,11 +114,21 @@ impl NandController {
             for &o in &[0x300usize, 0x304] {
                 page[o..o+4].copy_from_slice(&(start.wrapping_shl(17)).to_le_bytes());
             }
-            // Реальные 32 x 0x18 байт paging-дескрипторов из раздела PAGE1:
-            // /tmp/opencode/dec/ER_FLASH_CB_PAGE1.bin, смещение 0x11E05C.
-            if let Ok(pg) = fs::read("/tmp/opencode/dec/ER_FLASH_CB_PAGE1.bin") {
-                if pg.len() >= 0x11E35C {
-                    page[0x300..0x600].copy_from_slice(&pg[0x11E05C..0x11E35C]);
+            // Реальные paging-дескрипторы NAND (block_addr, size, type, id)
+            // находятся в дампе .smd. Прошивка разбирает таблицу 32 x 0x18
+            // с конца (0xC0147506: r5 = base + 0x2E8, шаг -0x18) и останавливается
+            // на первом пустом (-1) дескрипторе. Сжатая таблица из
+            // ER_FLASH_CB_PAGE1.bin содержит не адреса блоков, а смещения
+            // распакованных страниц, поэтому 0xC016FF10 её отвергал.
+            if let Ok(smd) = fs::read("/home/bogdan/Downloads/C3520XELJ1/C3520XFLJ1_C352WOXELJ1.smd") {
+                let ndesc = 7usize;
+                if smd.len() >= 0xD58 + ndesc * 0x18 {
+                    let dst = 0x300 + (32 - ndesc) * 0x18;
+                    for i in 0..ndesc {
+                        let src = 0xD58 + i * 0x18;
+                        page[dst + i*0x18..dst + (i+1)*0x18]
+                            .copy_from_slice(&smd[src..src + 0x18]);
+                    }
                 }
             }
             page[0x308..0x30C].copy_from_slice(&(n.efsparti.len() as u32).to_le_bytes());
