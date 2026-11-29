@@ -159,6 +159,11 @@ impl NandController {
             // Свободный блок 0x3E9 (< резервуара) с теми же реальными дескрипторами.
             n.add(0x3E9u32.wrapping_shl(0x11), page.clone());
         }
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(pg) = fs::read(Path::new(dir).join("C3520XFLJ1_BIN/C3520XELaFleur.cla/ER_FLASH_CB_PAGE1")) {
+                if pg.len() >= 0x20 { n.add(0x3000_0000, pg[..0x20].to_vec()); }
+            }
+        }
         n.add(0x000000, block0);
         n.add(0x020000, load_cla(&bin, "C3520XELaFleur.bmp", 0x20000));
         n.add_cla(0x040000, load_raw(&bin, "C3520XELaFleur.bootlcdact", 0x20000));
@@ -198,6 +203,13 @@ impl NandController {
     }
 
     pub fn read_image(&self, addr: u32) -> u8 {
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+            && (0x0006_0000..0x0006_0020).contains(&addr) {
+            if let Some(&(_, ref b)) = self.sparse.iter().find(|&&(o, _)| o == 0x3000_0000) {
+                let i = (addr - 0x0006_0000) as usize;
+                if i < b.len() { return b[i]; }
+            }
+        }
         // Сырые страницы NAND из дампа .smd имеют приоритет над
         // распакованными .cla: demand-paging разбирает заголовки страниц.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
