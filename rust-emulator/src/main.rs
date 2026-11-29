@@ -284,6 +284,11 @@ fn main() {
         let pc = cpu.r[15];
         cpu.mem.watch_pc = pc;
         cpu.mem.trace_step = i;
+        // WORKAROUND: простите за костыль, без него table[0] остаётся 0 и эмуляция застревает на шаге 876537
+        if from_main && workarounds && i > 876_400 {
+            let p = cpu.va2pa(0xC9EF_5B34);
+            cpu.mem.write32(p, 0x3EA);
+        }
         if i == 1000 { cpu.mem.code_watch_enabled = true; cpu.mem.text_readonly = true; }
         if i == 421_000_000 { cpu.mem.pt_watch_enabled = true; }
         // HOTPC: считаем редко (раз в 4096 тактов), чтобы не тормозить цикл
