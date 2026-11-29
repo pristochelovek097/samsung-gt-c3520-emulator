@@ -79,8 +79,10 @@ impl Memory {
         // Блоки 0..0x13E — реальные разделы ER_* из EFSPARTI (demand-paging),
         // а не только зарезервированные 0x3EA..0x3FF.
         if !((0x100..=0x400).contains(&block)
-             || matches!(block, 2 | 4 | 6 | 8 | 0xC8 | 0xCE))
-            || value & 0xFFFF != 0 { return; }
+             || matches!(block, 2 | 4 | 6 | 8 | 0xC8 | 0xCE)) { return; }
+        // Физические адреса разделов (<0x2000000) могут иметь ненулевое
+        // смещение внутри страницы (например 0xCE2000) — это не блок<<16.
+        if value >= 0x200_0000 && value & 0xFFFF != 0 { return; }
         // Адреса в Memory — физические (VA 0xC9xxxxxx → PA 0xC1xxxxxx).
         if !(0xC100_0000..0xC300_0000).contains(&addr) { return; }
         let desc = addr.wrapping_sub(0x14);
