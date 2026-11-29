@@ -287,7 +287,7 @@ fn main() {
         // WORKAROUND: простите за костыль, без него table[0] остаётся 0 и эмуляция застревает на шаге 876537
         if from_main && workarounds && i > 876_400 {
             let p = cpu.va2pa(0xC9EF_5B34);
-            cpu.mem.write32(p, 0x3EA);
+            cpu.mem.write32(p, 0x3E9);
         }
         if i == 1000 { cpu.mem.code_watch_enabled = true; cpu.mem.text_readonly = true; }
         if i == 421_000_000 { cpu.mem.pt_watch_enabled = true; }

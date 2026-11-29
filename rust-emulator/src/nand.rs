@@ -133,6 +133,8 @@ impl NandController {
             // Тот же честный блок данных должен отдаваться при чтении блока 0
             // (src=0, offset 0x300), откуда 0xC01547CC берёт paging-таблицу.
             block0[0x300..0x600].copy_from_slice(&page[0x300..0x600]);
+            // Свободный блок 0x3E9 (< резервуара) с теми же реальными дескрипторами.
+            n.add(0x3E9u32.wrapping_shl(0x11), page.clone());
         }
         n.add(0x000000, block0);
         n.add(0x020000, load_cla(&bin, "C3520XELaFleur.bmp", 0x20000));
