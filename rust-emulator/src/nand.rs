@@ -114,10 +114,11 @@ impl NandController {
             for &o in &[0x300usize, 0x304] {
                 page[o..o+4].copy_from_slice(&(start.wrapping_shl(17)).to_le_bytes());
             }
-            // Реальные 0x300 байт таблицы пейджинга из раздела PAGE1 (*.cla).
-            if let Ok(cla) = fs::read(bin.join("C3520XELaFleur.cla/ER_FLASH_CB_PAGE1")) {
-                if cla.len() >= 0x2300 {
-                    page[0x300..0x600].copy_from_slice(&cla[0x2000..0x2300]);
+            // Реальные 32 x 0x18 байт paging-дескрипторов из раздела PAGE1:
+            // /tmp/opencode/dec/ER_FLASH_CB_PAGE1.bin, смещение 0x11E05C.
+            if let Ok(pg) = fs::read("/tmp/opencode/dec/ER_FLASH_CB_PAGE1.bin") {
+                if pg.len() >= 0x11E35C {
+                    page[0x300..0x600].copy_from_slice(&pg[0x11E05C..0x11E35C]);
                 }
             }
             page[0x308..0x30C].copy_from_slice(&(n.efsparti.len() as u32).to_le_bytes());

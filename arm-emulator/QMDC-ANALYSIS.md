@@ -10660,3 +10660,37 @@ c0a87f34/38 add sp,#0x6c; pop {pc}
 Итог 200M (`--boot-workarounds`): `[FW-LOG] 59`, `RE=1`, `TIMERIRQ=0`,
 `LCD 4/2/2`, `WFI=0`, aborts=0, `TASK=0 HISR=0 TIMR=0`, `TCT=0`,
 HOTPC `0xC03E0114`, `0xC045102C`, `0xC0451038`.
+
+## Формат paging-дескрипторов и реальная таблица (2026-11-29, от `d142f94`)
+
+Дизассембл:
+
+```
+c0147506 f8b5 push; movs r5,r0; movs r4,#1; lsls r4,#0xa (0x400)
+c0147510 bl 0xC0423eba; mov r7,r0; blx 0xC044F59C
+c0147522 adds r5,r5,#0x2E8        ; 32 x 0x18 таблица
+c014752a bl 0xC016FF10            ; проверка 1
+c0147542 bl 0xC016FEEC            ; проверка 2
+c0147554 add r4,#1; subs r5,#0x18 ; 32 элемента
+c016ff10 ldr r1,[r0]; movs r4,#0; mvns r4 (=-1)
+c016ff18 lsls r2,r1,#0xf; cmp r2,#0; bne reject
+c016ff1e movs r3,#1; lsls r3,#0x11 (0x20000)
+c016ff22 cmp r1,r3; blt reject
+c016ff26 ldr r2,[pc] -> 0x07D20000; cmp r1,r2; ble ok
+c016ff30 ldr r2,[r0,#4]; cmp r2,#0x20000; ... cmp r2,(0x07D40000-r1)
+c016ff46 ldr r1,[r0,#8]; lsrs r2,r1,#0xc; bne reject
+```
+
+То есть дескриптор 0x18: `[+0]` = start в `[0x20000, 0x07D20000]`,
+`[+4]` = size/end в `[0x20000, 0x07D40000-start]`, `[+8]>>12 == 0`.
+
+Реальные 32 x 0x18 байт найдены в `/tmp/opencode/dec/ER_FLASH_CB_PAGE1.bin`
+по смещению **0x11E05C** (все 32 записи проходят `0xC016FF10`), а также
+дубль в `ER_FLASH_CB_MAIN.bin` по `0xD0D300`. В WORKAROUND `nand.rs` эти
+0x300 байт теперь отдаются по смещению `0x300` BML-страницы.
+
+Ошибка `0x4E` не ушла: `0xC01547CC` не доходит до копирования, так как
+`table[0]=0` и `0xC02C1C3C(0x300)` возвращает 0. Потребовался бы патч
+таблицы/хук трансляции — запрещено. Итог 200M: `[FW-LOG] 59`, `RE=1`,
+`TIMERIRQ=0`, `LCD 4/2/2`, `WFI=0`, aborts=0, `TASK=0 HISR=0 TIMR=0`,
+`TCT=0`, HOTPC `0xC03E0114`, `0xC045102C`, `0xC0451038`.
