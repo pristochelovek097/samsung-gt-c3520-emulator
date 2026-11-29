@@ -138,7 +138,7 @@ impl NandController {
                 if smd.len() >= 0xD58 + ndesc * 0x18 {
                     let dst = 0x300 + (32 - ndesc) * 0x18;
                     for i in 0..ndesc {
-                        let src = 0xD58 + i * 0x18;
+                        let src = 0xD58 + (ndesc - 1 - i) * 0x18;
                         page[dst + i*0x18..dst + (i+1)*0x18]
                             .copy_from_slice(&smd[src..src + 0x18]);
                     }

@@ -76,7 +76,11 @@ impl Memory {
         // Номер блока NAND в старших 16 битах (0x03EA0000 = блок 0x3EA).
         // Дескриптор формируется в верхней SDRAM (стек прошивки).
         let block = value >> 16;
-        if !(0x100..=0x400).contains(&block) || value & 0xFFFF != 0 { return; }
+        // Блоки 0..0x13E — реальные разделы ER_* из EFSPARTI (demand-paging),
+        // а не только зарезервированные 0x3EA..0x3FF.
+        if !((0x100..=0x400).contains(&block)
+             || matches!(block, 2 | 4 | 6 | 8 | 0xC8 | 0xCE))
+            || value & 0xFFFF != 0 { return; }
         // Адреса в Memory — физические (VA 0xC9xxxxxx → PA 0xC1xxxxxx).
         if !(0xC100_0000..0xC300_0000).contains(&addr) { return; }
         let desc = addr.wrapping_sub(0x14);
