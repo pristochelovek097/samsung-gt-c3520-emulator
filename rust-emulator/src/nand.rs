@@ -63,6 +63,12 @@ impl NandController {
         // 2048 байт данных + 64 байта OOB (делимость 0x800/0x840).
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             let smd_all = fs::read(&smd).unwrap_or_default();
+            // Блок 0 — это реальная страница 0 NAND из дампа (SMDHEAD0 занимает
+            // 0x800 байт, а не 0x120). Копирование из файлового заголовка давало
+            // мусор вместо заголовка запроса demand-paging по адресу 0x100.
+            if smd_all.len() >= 0x2800 {
+                block0[..0x2000].copy_from_slice(&smd_all[0x800..0x2800]);
+            }
             if smd_all.len() > 0x800 {
                 let cnt = (smd_all.len() - 0x800) / 0x840;
                 for i in 0..cnt {
@@ -108,6 +114,13 @@ impl NandController {
                 page[o..o+4].copy_from_slice(&start.to_le_bytes());
                 page[o+4..o+8].copy_from_slice(&used.to_le_bytes());
                 page[o+8..o+12].copy_from_slice(&packed.to_le_bytes());
+            }
+            // Заголовок demand-paging (0xC0147594): тип (0..2) и счётчик
+            // читаются по смещению 0x100 страницы. Реальные значения есть
+            // в странице 0 дампа .smd (0x900), а не в подставной карте разделов.
+            let smd_hdr = fs::read(&smd).unwrap_or_default();
+            if smd_hdr.len() >= 0x940 {
+                page[0x100..0x140].copy_from_slice(&smd_hdr[0x900..0x940]);
             }
             // Paging-дескриптор (0x300) — из первой записи EFSPARTI.
             let (start, used, _) = n.efsparti[0];
