@@ -126,6 +126,28 @@ impl Memory {
                 self.dram[q + k] = spare[k];
             }
         }
+        // Контроллер ECC: дескриптор READ PAGE содержит буфер результата
+        // (+0x2C) и число секторов (+0x24). Аппаратура вычисляет по 3 байта
+        // ECC на сектор и кладёт их в этот буфер с шагом 4 байта. Прошивка
+        // затем сверяет их с ECC из OOB-FIFO (0xC0A8A870). Наша модель NAND
+        // уже отдаёт согласованный ECC страницы в spare_for_page, поэтому
+        // заполняем буфер теми же байтами (после сырого OOB, чтобы не
+        // перекрыть его областью OOB-приёмника).
+        let ecc_dst = self.read32_raw(desc.wrapping_add(0x2C));
+        let ecc_nsec = self.read32_raw(desc.wrapping_add(0x24)).min(16);
+        let ecc_pa = ecc_dst.wrapping_sub(0x0800_0000);
+        if (DRAM_BASE..DRAM_BASE + DRAM_LEN as u32).contains(&ecc_pa) {
+            let base = ecc_pa.wrapping_sub(DRAM_BASE) as usize;
+            for sec in 0..ecc_nsec as usize {
+                let o = 1 + sec * 0x10;
+                for b in 0..4usize {
+                    let idx = base + sec * 4 + b;
+                    if idx < self.dram.len() {
+                        self.dram[idx] = if b < 3 { spare[o + b] } else { 0xFF };
+                    }
+                }
+            }
+        }
         // Статус канала и IRQ-статус DMA (биты 9+10 читает 0xC041B2F8).
         self.mmio.insert(0x7000_4000, 0x4000_0000);
         self.mmio.insert(0x7000_402C, 0x600);
