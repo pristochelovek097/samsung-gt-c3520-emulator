@@ -539,6 +539,14 @@ fn main() {
         println!("[DRAMSCAN] words={} TASK={} HISR={} TIMR={}", d.len()/4, cnt[0], cnt[1], cnt[2]);
         for &(a, v) in &hits { println!("[DRAMSCAN] va={:08x} sig={:08x}", a, v); }
         println!("[TCT] TCT_Schedule calls=0 (символ отсутствует в MAIN; idle 0xC002B52A hits={})", idle_hits);
+        // Честная RTKE-метрика: образ использует NXP RTKE/GIOSA, а не Nucleus,
+        // поэтому сигнатуры Nucleus (TASK/HISR/TIMR) не применимы. RTKE-задачи
+        // имеют имена вида "<module>.<obj>.mcci.com"; счётчик — сколько таких
+        // имён реально наблюдалось в аргументах вызовов прошивки (sniffer).
+        let mut rtke_tasks: Vec<&str> = strings_seen.iter()
+            .filter(|s| s.ends_with(".mcci.com")).map(|s| s.as_str()).collect();
+        rtke_tasks.sort();
+        println!("[RTKE] task-name strings={} {:?}", rtke_tasks.len(), rtke_tasks);
         println!("[GUI] enabled={} open={} fb=240x320", gui, gui_open);
     }
     println!("[HOTPC] {}", top.join(" "));

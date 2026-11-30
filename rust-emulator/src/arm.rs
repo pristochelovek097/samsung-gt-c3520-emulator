@@ -496,7 +496,7 @@ impl<'a> Arm<'a> {
             let signed = bit(insn, 6); let half = bit(insn, 5);
             let rn = (insn >> 16) & 0xF; let rd = (insn >> 12) & 0xF;
             let base = self.read_reg(rn);
-            let mut offset = if i { insn & 0xF } else { self.shifted_register(insn) };
+            let mut offset = if i { (((insn >> 8) & 0xF) << 4) | (insn & 0xF) } else { self.shifted_register(insn) };
             if !u { offset = offset.wrapping_neg(); }
             let address = if p { base.wrapping_add(offset) } else { base };
             let wb = base.wrapping_add(offset);
@@ -587,6 +587,25 @@ impl<'a> Arm<'a> {
         if bits == 0 || bits == 1 {
             let opcode = (insn >> 21) & 0xF;
             let s = bit(insn, 20);
+            // SMULBB/SMULBT/SMULTB/SMULTT (ARMv5TE):
+            //   cond 00010110 Rd 0000 Rs 1 y x 0 Rm — маска 0x0FF00090 == 0x01600080.
+            // Без этого декода инструкция проваливается в ALU-ветку (opcode 11 = CMN),
+            // Rd не пишется, и вычисленный размер буфера остаётся 0.
+            if (insn & 0x0FF0_0090) == 0x0160_0080 {
+                let rd = (insn >> 16) & 0xF;
+                let rs = (insn >> 8) & 0xF;
+                let rm = insn & 0xF;
+                let top_s = bit(insn, 6);
+                let top_m = bit(insn, 5);
+                let sv = self.read_reg(rs);
+                let mv = self.read_reg(rm);
+                let a = (if top_s { (sv >> 16) & 0xFFFF } else { sv & 0xFFFF }) as u16 as i16 as i32;
+                let b = (if top_m { (mv >> 16) & 0xFFFF } else { mv & 0xFFFF }) as u16 as i16 as i32;
+                let res = a.wrapping_mul(b) as u32;
+                self.write_reg(rd, res);
+                if s { self.set_nz(res); }
+                return;
+            }
             // SMLABB/SMLABT/SMLATB/SMLATT (ARMv5TE):
             //   cond 00010 Rd Rn Rs 100x Rm  — маска 0x0FF00090 == 0x01000080
             // Знаковые байты: бит 5 выбирает верхний байт первого сомножителя

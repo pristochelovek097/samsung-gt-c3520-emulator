@@ -263,6 +263,31 @@ impl Memory {
         // LSR UART: TX FIFO пуст, передатчик готов — прошивка не висит.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && (0x8000_0000..0x8000_1000).contains(&addr) && (addr & 0xFF) == 0x14 { return 0x60; }
+        // PNX4910: блок периферии 0x7E000000 (в таблице 0xC0003200 —
+        // PERIPHERAL_CAM). Смещение 0 — аппаратный read-only ID блока.
+        // MCCI-стек USB при открытии endpoint'а (0xC03EACE0 → 0xC0407A38)
+        // читает его и сверяет с 0xE241FA05. Ни прошивка, ни boot-поток по
+        // этому адресу НЕ пишут, а константа 0xE241FA05 в образе встречается
+        // только как литерал сравнения (0xC0407A50). Это модель штатного
+        // регистра устройства, не RAM-патч и не PC-хук.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (addr & !3) == 0x7E00_0000 { return 0xE241_FA05; }
+        // PNX4910: блок 0x7D000000 (в таблице 0xC0003200 — PERIPHERAL_DDR).
+        // Регистр версии блока +0xFFC. Драйвер ViRen читает его через
+        // 0xC044758C (режим 5) и в ViRenSnCreate (0xC0AAED78) сверяет
+        // с 0x3600 — «VREN_3.6.0» (строка рядом с проверкой). Прошивка по
+        // этому адресу никогда не пишет. Модель штатного регистра устройства.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (addr & !3) == 0x7D00_0FFC { return 0x0000_3600; }
+        // Периферия 0x7E000000: файл регистров. Командный бит 1 в 0x7E000140 —
+        // самосбрасываемый (устройство мгновенно завершает команду), поэтому
+        // на чтении он снят.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (0x7E00_0000..0x7E00_2000).contains(&(addr & !3)) {
+            let v = *self.mmio.get(&(addr & !3)).unwrap_or(&0);
+            if (addr & !3) == 0x7E00_0140 { return v & !2; }
+            return v;
+        }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             // PNX4910 64-битный свободнобегущий таймер. Прошивка читает его
             // парой LDRD (0xC002B510 → 0xC002C94C busy-wait). Без хода счётчика
@@ -325,6 +350,11 @@ impl Memory {
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if addr == 0x7400_2020 { self.nand.on_data_write((value & 0xFF) as u8); }
             if addr == 0x7400_202C { self.nand.on_status_write(value); }
+            // Периферия 0x7E000000: файл регистров.
+            if (0x7E00_0000..0x7E00_2000).contains(&(addr & !3)) {
+                self.mmio.insert(addr & !3, value);
+                return;
+            }
         }
         // Базовый DMA: запись бита завершения/стата в 0x70004008 завершает трансфер.
         if (addr & !3) == 0x7000_4008 && (value & 0x4000_0000) != 0
@@ -344,6 +374,18 @@ impl Memory {
         // 0x74008004/08 снимает активный источник src=17 в 0x7000102C.
         if (addr & !3) == 0x7400_202C || (addr & !3) == 0x7400_8004 || (addr & !3) == 0x7400_8008 {
             self.mmio.insert(0x7000_102C, 0);
+        }
+        // Device-модель VPS/HAU (графический сопроцессор) 0x70008000.
+        // В железе старт блока (запись 0x70008004=2 из 0xC002579A/0xC00585FA)
+        // завершается АСИНХРОННО: по окончании инициализации сопроцессор
+        // выставляет флаг готовности в shared RAM [0x30010515]=1. Прошивка ждёт
+        // его в спин-цикле 0xC03AC594 (через getter 0xC0025DF8), а сам флаг
+        // не пишет ни MAIN, ни ROOT, ни ITCM (проверено сплошным сканом) — его
+        // ставит внешний агент. Моделируем завершение синхронно по старту блока.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+            && (addr & !3) == 0x7000_8004 && (value & 0xFF) != 0 {
+            let p = self.page_mut(0x3001_0515);
+            p[0x515] = 1;
         }
         let old = if self.watch_addr != 0 || self.code_watch_enabled { self.read32_raw(addr) } else { 0 };
         self.note_write(addr & !3, old, value);
