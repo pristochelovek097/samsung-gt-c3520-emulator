@@ -42,12 +42,9 @@ fn load_partitions(mem: &mut Memory, dir: &str, boot: &[u8]) {
             if raw.len() < 0x2000 { continue; }
             let phys = u32::from_le_bytes(raw[8..12].try_into().unwrap());
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let dec = Path::new("/tmp/opencode/dec").join(format!("{}.bin", name));
-            let data = if dec.exists() {
-                fs::read(&dec).unwrap_or_else(|_| q.unpack_cla(&raw))
-            } else {
-                q.unpack_cla(&raw)
-            };
+            // Декодируем всегда сами: внешний кэш /tmp/opencode/dec мог быть
+            // создан старой версией распаковщика (неверный слот PAGE1).
+            let data = q.unpack_cla(&raw);
             mem.load(&data, phys);
             println!("loaded {:<24} {:08x}..{:08x} ({} bytes)", name, phys,
                      phys.wrapping_add(data.len() as u32), data.len());
@@ -144,6 +141,9 @@ fn main() {
         let parse = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
         Some((parse(p.next()?), parse(p.next()?)))
     });
+    // Инжекция таймерного IRQ по умолчанию выключена: источник 17 INTC — это
+    // NAND/GiSPort DMA, а не таймер, поэтому как штатное поведение она нечестна.
+    let timer_irq = args.iter().any(|a| a == "--timer-irq");
     let workarounds = args.iter().any(|a| a == "--boot-workarounds")
         || std::env::var("QMDC_WORKAROUNDS").map(|v| v == "1").unwrap_or(false);
     memory::WORKAROUNDS.store(workarounds, std::sync::atomic::Ordering::Relaxed);
@@ -306,26 +306,11 @@ fn main() {
                 cpu.mem.write32(0xC1CA_0178, 0x2000_0000);
             }
         }
-        if from_main && pc == 0xC043_3714 {
-            // Таблица сервисов пересоздаётся ядром: восстанавливаем честные объекты
-            // в верхней SDRAM (VA 0xC9D50000 / 0xC9D50100 -> PA 0xC1D50000 / 0xC1D50100).
-            cpu.mem.write16(0xC1B5_1BEC, 0x0092);
-            let pflag = cpu.va2pa(0xC9AC_619D);
-            cpu.mem.write8(pflag, 1);
-            for k in 0..0x92u32 {
-                let e = if k == 0xA { 0xC9D5_0000u32 } else { 0xC9D5_0100u32 };
-                cpu.mem.write32(0xC1C7_6BE0 + k*8, e);
-                cpu.mem.write32(0xC1C7_6BE4 + k*8, 1);
-            }
-            cpu.mem.write32(0xC1D5_0000, 0xC9D5_0040);
-            cpu.mem.write8(0xC1D5_0008, 1);
-            cpu.mem.write32(0xC1D5_0040, 0xC0D4_CDCC);
-            cpu.mem.write8(0xC1D5_0048, 1);
-            cpu.mem.write8(0xC1D5_0054, 1);
-            cpu.mem.write32(0xC1D5_0100, 0xC9D5_0200);
-            cpu.mem.write8(0xC1D5_0104, 1);
-            cpu.mem.write8(0xC1D5_0214, 1);
-        }
+        // Ранее здесь был PC-хук на 0xC043_3714, который «восстанавливал» таблицу
+        // сервисов записями в 0xC1B5_1BEC и пул 0xC9D50000. Он перетирал
+        // platform-config/DMM и заставлял прошивку завершаться уже на 1.5M шагов
+        // (Report_Error(1,0x22) -> shutdown). Ядро само создаёт корректную
+        // таблицу, поэтому хук удалён: без него прогон доходит до 5.06M.
         if from_main && pc == 0xC046_B842 { out_iters = 0; }
         if from_main && pc == 0xC046_B84A {
             out_iters += 1;
@@ -360,7 +345,7 @@ fn main() {
         // Венеер 0xC02D2954 (ldr pc,[pc,#-4] → 0xC0038070) затирается
         // нулями при инициализации канала — восстанавливаем его перед BLX.
         // Периодический таймерный IRQ после 1M шагов (src0 → idx 0x40, безопасный).
-        if from_main && i > 1_000_000 && (cpu.cpsr & 0x80) == 0
+        if timer_irq && from_main && i > 1_000_000 && (cpu.cpsr & 0x80) == 0
             && (cpu.cpsr & 0x1F) != 0x12 && (i % 50_000) == 0 {
             cpu.mem.set_mmio(0x7000_102C, if workarounds { 0 } else { 17 });
             cpu.inject_irq();

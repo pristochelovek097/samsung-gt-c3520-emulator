@@ -419,9 +419,11 @@ impl<'a> Arm<'a> {
     pub fn step(&mut self, trace: bool) {
         if self.halted { return; }
         self.cur_insn_pc = self.r[15] & !3;
-        // Жёсткий trap: PC вышел за валидные области кода.
+        // Жёсткий trap: PC вышел за валидные области кода. Диапазон
+        // 0xA000_0000..0xA080_0000 — demand-paged образ PAGE1 (до 0xA07668CC).
         let cur = self.r[15];
-        if !(cur < 0x4_0000 || (cur >= 0xC000_0000 && cur < 0xC120_0000)) {
+        if !(cur < 0x4_0000 || (cur >= 0xC000_0000 && cur < 0xC120_0000)
+             || (cur >= 0xA000_0000 && cur < 0xA080_0000)) {
             self.halted = true;
             self.halt_reason = format!("PC escaped code region at {:08x}", cur);
             return;
@@ -948,7 +950,12 @@ impl<'a> Arm<'a> {
                     else { let v = self.r[i as usize]; self.wr32(a, v); a = a.wrapping_add(4); }
                 }
             }
-            self.write_reg(rn, a);
+            // Thumb LDMIA: если базовый регистр входит в список, сохраняется
+            // загруженное из памяти значение, а writeback не выполняется.
+            // STMIA всегда пишет базу обратно. (ARM DDI 0100, 16-бит LDMIA.)
+            if !(ldm && bit(list, rn)) {
+                self.write_reg(rn, a);
+            }
             return;
         }
         if top == 0xD && ((insn >> 8) & 0xF) < 0xE {
