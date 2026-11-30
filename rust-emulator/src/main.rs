@@ -255,15 +255,10 @@ fn main() {
     let mut idle_hits = 0u64;
     let mut nand_id_cmd = false;
     let mut vec_restores = 0u64;
-    let mut dbg_once = false;
     let mut saw_os_init = false;
     let mut saw_dispatch = false;
     let t0 = Instant::now();
 
-    // DMM1: валидный дескриптор пула — байт +2 (>=1) требует проверка
-    // 0xC042E14A; без него дmm1excp.c вызывается по кругу.
-    cpu.mem.write8(0xC9AF_ED1A, 0xFF);
-    cpu.mem.write8(0xC9B5_1B47, 0x20);
     // Region$$Table ROOT 0x2C08: src=0xC0008D04, dst VA 0x00010000,
     // dst_end=0x000108B8 → длина 0x8B8; PA-адрес 0x2FFE0000.
     if let Ok(rootd) = fs::read("/tmp/opencode/dec/ER_FLASH_CB_ROOT.bin") {
@@ -317,8 +312,6 @@ fn main() {
             cpu.mem.write16(0xC1B5_1BEC, 0x0092);
             let pflag = cpu.va2pa(0xC9AC_619D);
             cpu.mem.write8(pflag, 1);
-            cpu.mem.write8(0xC1B5_1B47, 1);
-            cpu.mem.write16(0xC1B5_1B48, 0x900);
             for k in 0..0x92u32 {
                 let e = if k == 0xA { 0xC9D5_0000u32 } else { 0xC9D5_0100u32 };
                 cpu.mem.write32(0xC1C7_6BE0 + k*8, e);
@@ -332,22 +325,6 @@ fn main() {
             cpu.mem.write32(0xC1D5_0100, 0xC9D5_0200);
             cpu.mem.write8(0xC1D5_0104, 1);
             cpu.mem.write8(0xC1D5_0214, 1);
-        }
-        // Эмуляция пула блоков: честные данные для аллокатора 0xC0411BDE.
-        if from_main && pc == 0xC041_1BDE && !dbg_once {
-            dbg_once = true;
-            let p_base = cpu.va2pa(0xC9B5_1B84);
-            let p_n0 = cpu.va2pa(0xC9B5_1BDE);
-            let p_n1 = cpu.va2pa(0xC9B5_1B46);
-            let base = cpu.mem.read32(p_base);
-            let bp = cpu.va2pa(base);
-            cpu.mem.write16(p_n0, 0);
-            cpu.mem.write8(p_n1, 0x20);
-            for k in 0..0x20u32 {
-                cpu.mem.write32(bp + k*0x1c, 0xC9D5_1000 + k*0x40);
-                cpu.mem.write32(bp + k*0x1c + 8, 0x40);
-                cpu.mem.write8(0xC1D5_1000 + k*0x40, k);
-            }
         }
         if from_main && pc == 0xC046_B842 { out_iters = 0; }
         if from_main && pc == 0xC046_B84A {
@@ -422,10 +399,6 @@ fn main() {
         if from_main && pc == 0xC041_72E0 {
             let pl = cpu.va2pa(0xC9B5_1B47);
             cpu.mem.write8(pl, 0x20);
-        }
-        if from_main && pc == 0xC042_E114 {
-            let pd = cpu.va2pa(0xC9AF_ED18);
-            cpu.mem.write8(pd.wrapping_add(2), 0xFF);
         }
         // Semihosting SYS_OPEN (svc #0xab, r0=1) из _initio:
         // возвращаем валидный дескриптор и продолжаем без SVC-ловушки.
