@@ -93,10 +93,9 @@ fn boot_screen(dir: &str, boot: &[u8], gui: bool) {
     println!("[LCDACT] executed {} instr, halted={}", lc.instructions, lc.halted);
 
     let rgb = decompress_image_rgb565(dir, boot);
-    bm.write32(0x7400_2000, 0x2C);
     for p in rgb.chunks_exact(2) {
-        let v = u16::from_le_bytes([p[0], p[1]]) as u32;
-        bm.write32(0x7400_2100, v);
+        let v = u16::from_le_bytes([p[0], p[1]]);
+        bm.lcd.push(v);
     }
     println!("[BOOTSCREEN] commands={} pixels={}", bm.lcd.commands, bm.lcd.pixels);
     let _ = bm.lcd.save_png("/tmp/opencode/bootscreen.png");

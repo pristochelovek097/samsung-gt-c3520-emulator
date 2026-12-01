@@ -43,6 +43,36 @@ pub struct Memory {
     pub uart_tx: Vec<u8>,
     /// Свободно бегущий тактовый счётчик для моделей периферии (таймер 0x70017040).
     pub clock: u64,
+    /// Общий DMA-контроллер PNX4910 (0x74008000).
+    pub dma: DmaEngine,
+}
+
+/// Один канал DMA-контроллера `0x74008000`.
+///
+/// Раскладка восстановлена по дизассемблеру:
+/// `0xC0242E1C` (install), `0xC02CD334` (enable), `0xC035CB60` (запуск).
+/// Канал `n` находится по адресу `0x74008020 + n*0x20` (блок 0x74008000 —
+/// 0x20-байтный заголовок), поля:
+///   `+0x00` trigger (запись 1), `+0x04` control (бит 2 — enable),
+///   `+0x08` (побочное чтение), `+0x0C` status (биты [7:6]),
+///   `+0x10` source (физ. адрес), `+0x14` count (байт),
+///   `+0x18`/`+0x1C` параметры.
+#[derive(Clone, Copy, Default)]
+pub struct DmaChannel {
+    pub ctrl: u32,
+    pub src: u32,
+    pub count: u32,
+    pub p18: u32,
+    pub p1c: u32,
+    pub status: u32,
+}
+
+pub struct DmaEngine {
+    pub ch: [DmaChannel; 20],
+}
+
+impl DmaEngine {
+    pub fn new() -> Self { Self { ch: [DmaChannel::default(); 20] } }
 }
 
 impl Memory {
@@ -62,6 +92,7 @@ impl Memory {
             pt_watch_enabled: false, pt_writes: Vec::new(), fifo_bytes: Vec::new(), pmu_writes: Vec::new(),
             trace_range: None, trace_step: 0, trace_value: None, trace_addr: None,
             dma_request: None, uart_tx: Vec::new(), clock: 0,
+            dma: DmaEngine::new(),
         }
     }
 
@@ -164,6 +195,72 @@ impl Memory {
         self.mmio.insert(0x7000_102C, 17);
     }
 
+    /// Адрес канала DMA: `0x74008020 + n*0x20`. Возвращает `(n, offset)`.
+    #[inline]
+    fn dma_reg(addr: u32) -> Option<(usize, u32)> {
+        let a = addr & !3;
+        if !(0x7400_8020..0x7400_82A0).contains(&a) { return None; }
+        let rel = a - 0x7400_8020;
+        let n = (rel / 0x20) as usize;
+        let off = rel % 0x20;
+        if n >= 20 { return None; }
+        Some((n, off))
+    }
+
+    #[inline]
+    fn dma_write(&mut self, addr: u32, value: u32) {
+        let Some((n, off)) = Self::dma_reg(addr) else { return; };
+        match off {
+            0x00 => { if value & 1 != 0 { self.dma.ch[n].status |= 0x40; } }
+            0x04 => { self.dma.ch[n].ctrl = value; }
+            0x10 => { self.dma.ch[n].src = value; }
+            0x14 => { self.dma.ch[n].count = value; self.dma_run(n); }
+            0x18 => { self.dma.ch[n].p18 = value; }
+            0x1C => { self.dma.ch[n].p1c = value; }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dma_read(&mut self, addr: u32) -> Option<u32> {
+        let (n, off) = Self::dma_reg(addr)?;
+        let v = match off {
+            0x04 => self.dma.ch[n].ctrl,
+            0x0C => {
+                // Читается сервисом 0xC041B2C8; ISR крутится пока != 0,
+                // поэтому чтение сбрасывает состояние.
+                let s = self.dma.ch[n].status;
+                self.dma.ch[n].status = 0;
+                s
+            }
+            0x10 => self.dma.ch[n].src,
+            0x14 => self.dma.ch[n].count,
+            0x18 => self.dma.ch[n].p18,
+            0x1C => self.dma.ch[n].p1c,
+            _ => 0,
+        };
+        Some(v)
+    }
+
+    /// Завершение трансфера канала. Для канала 13 (AUXPAR, см. `0xC03874A4`)
+    /// данные уходят в порт данных `0x74002020`. Остальные каналы только
+    /// отмечают готовность: их получатель — периферия, которой у нас нет.
+    #[inline]
+    fn dma_run(&mut self, n: usize) {
+        let ch = self.dma.ch[n];
+        if ch.count == 0 || (ch.ctrl & 4) == 0 { return; }
+        if n == 13 {
+            let words = (ch.count / 4) as usize;
+            for k in 0..words {
+                let w = self.read32_raw(ch.src.wrapping_add((k as u32) * 4));
+                self.lcd.write(0x7400_2020, w);
+            }
+        }
+        self.dma.ch[n].status |= 0xC0; // биты [7:6] = 3
+        self.dma.ch[n].count = 0;
+        self.mmio.insert(0x7400_202C, 0x8000_0600);
+    }
+
     #[inline]
     pub fn trace_write_value(&mut self, addr: u32, value: u32, width: u32) {
         let Some((lo, hi)) = self.trace_value else { return; };
@@ -260,6 +357,10 @@ impl Memory {
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
         self.trace_access(addr, false, 0, 4);
+        // Общий DMA-контроллер 0x74008000.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(v) = self.dma_read(addr) { return v; }
+        }
         // LSR UART: TX FIFO пуст, передатчик готов — прошивка не висит.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && (0x8000_0000..0x8000_1000).contains(&addr) && (addr & 0xFF) == 0x14 { return 0x60; }
@@ -343,6 +444,10 @@ impl Memory {
     pub fn write32(&mut self, addr: u32, value: u32) {
         self.trace_access(addr, true, value, 4);
         self.trace_write_value(addr, value, 4);
+        // Общий DMA-контроллер 0x74008000.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if Self::dma_reg(addr).is_some() { self.dma_write(addr, value); return; }
+        }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             self.dma_snoop(addr, value);
             if (addr & !3) == 0x7000_4008 { self.dma_complete(value); }
@@ -508,9 +613,13 @@ impl Memory {
     }
 
     fn lcd_port(&self, addr: u32) -> bool {
-        addr == 0x7400_2000 || addr == 0x7400_2100
-            || (addr & !1) == 0x7401_900C
-            || (addr & 0xFFFF_0000) == 0x7402_0000
+        // AUXPAR: только ctrl и порт данных перехватываются моделью.
+        // Банки конфигурации/статус остаются обычными регистрами (mmio),
+        // чтобы чтение назад работало как раньше. NAND OOB-FIFO
+        // 0x74002140.. сюда не попадает. Легаси-порт 0x74002100 прошивкой
+        // не используется (трасса: 0 обращений) — убран.
+        let a = addr & !3;
+        a == 0x7400_2000 || a == 0x7400_2020
     }
 
     pub fn memset(&mut self, from: u32, to: u32, value: u32) {

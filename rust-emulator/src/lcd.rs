@@ -1,47 +1,74 @@
-//! LcdController 240x320 RGB565 + MMIO 0x74002000/0x74002100/0x7401900E.
+//! Модель AUXPAR-контроллера ЖКИ PNX4910 (`0x74002000`), 240x320 RGB565.
+//!
+//! Карта регистров восстановлена по дизассемблеру прошивки
+//! (`0xC03874A4` — enable, `0xC033C600` — поток в FIFO, `0xC041B2F8` — ISR):
+//!
+//! | адрес            | смысл                                             |
+//! |------------------|---------------------------------------------------|
+//! | `0x74002000`     | глобальный ctrl; бит 0 — enable                   |
+//! | `0x74002004+idx*4` | банк конфигурации каналов #0                    |
+//! | `0x74002104+idx*4` | банк конфигурации каналов #1                    |
+//! | `0x74002020`     | порт данных (32-бит)                              |
+//! | `0x74002024`     | дескриптор                                        |
+//! | `0x74002028`     | аргумент дескриптора                              |
+//! | `0x7400202C`     | статус (ISR проверяет биты 9 и 10)                |
+//! | `0x74002030`     | ack                                               |
+//! | `0x7400213C`     | триггер                                           |
+//!
+//! В железе `0x74002020` — порт данных параллельного интерфейса панели.
+//! Точный формат слова не задокументирован. Наблюдения Этапа 2 показали, что
+//! на этой шине идёт gamma/init-поток (таблицы калибровки), а не пиксели,
+//! поэтому сырые 32-битные слова только фиксируются в `stream`, а кадр
+//! наполняется исключительно через `push()` (host-логотип `boot_screen`).
 pub struct LcdController {
     pub frame: Vec<u16>,
     pub cursor: usize,
-    pub command: u32,
+    /// Глобальный ctrl (0x74002000), включая бит enable.
+    pub ctrl: u32,
     pub commands: u64,
     pub pixels: u64,
     pub frames: u64,
+    /// Сырые 32-битные слова, отправленные в порт данных 0x74002020.
+    pub stream: Vec<u32>,
     pub writes: Vec<(u32, u32)>, // последние записи для логов
 }
 
 impl LcdController {
     pub fn new() -> Self {
-        Self { frame: vec![0; 240 * 320], cursor: 0, command: 0,
-               commands: 0, pixels: 0, frames: 0, writes: Vec::new() }
+        Self { frame: vec![0; 240 * 320], cursor: 0, ctrl: 0,
+               commands: 0, pixels: 0, frames: 0, stream: Vec::new(), writes: Vec::new() }
     }
 
     pub fn reset(&mut self) {
-        self.cursor = 0; self.command = 0; self.commands = 0;
-        self.pixels = 0; self.frames = 0; self.frame.fill(0);
+        self.cursor = 0; self.ctrl = 0; self.commands = 0;
+        self.pixels = 0; self.frames = 0; self.frame.fill(0); self.stream.clear();
     }
 
     pub fn write(&mut self, addr: u32, value: u32) {
         if self.writes.len() < 4096 { self.writes.push((addr, value)); }
-        if addr == 0x7400_2000 {
-            self.command = value & 0xFFFF;
-            self.commands += 1;
-            if self.command == 0x2C || self.command == 0x38 { self.cursor = 0; }
-        } else if addr == 0x7400_2100 {
-            self.push((value & 0xFFFF) as u16);
-        } else if (addr & !1) == 0x7401_900C {
-            if (addr & 1) != 0 { self.push((value & 0xFFFF) as u16); }
-            else {
-                self.command = value & 0xFFFF;
-                self.commands += 1;
-                if self.command == 0x2C || self.command == 0x38 { self.cursor = 0; }
+        match addr & !3 {
+            // Глобальный ctrl: бит 0 — enable (0xC03874BE), биты [17:0] —
+            // слово конфигурации панели (0xC01C24B2 пишет 0x20000).
+            0x7400_2000 => {
+                if (value & 1) != (self.ctrl & 1) { self.commands += 1; }
+                self.ctrl = value;
             }
-        } else if (addr & 0xFFFF_0000) == 0x7402_0000 {
-            let off = addr & 0xFFFF;
-            if off == 0x28 {
-                if (self.command & 0x100) != 0 { self.push((value & 0xFFFF) as u16); }
-                else { self.command = value; self.commands += 1; }
-            } else if off == 0x2C { self.command = value; self.commands += 1; }
-            else if off == 0x30 { self.cursor = value as usize; }
+            // Банки конфигурации каналов.
+            0x7400_2004..=0x7400_201C | 0x7400_2104..=0x7400_211C => {
+                self.commands += 1;
+            }
+            // Порт данных: только фиксируем сырой поток. Отрисовка сюда
+            // намеренно не выполняется — на этой шине gamma/init-таблицы,
+            // а не пиксели (вывод Этапа 2).
+            0x7400_2020 => {
+                if self.stream.len() < 1 << 16 { self.stream.push(value); }
+            }
+            // Дескриптор/аргумент/статус/ack/триггер — регистры управления.
+            0x7400_2024 | 0x7400_2028 | 0x7400_202C | 0x7400_2030
+                | 0x7400_203C | 0x7400_213C => {
+                self.commands += 1;
+            }
+            _ => {}
         }
     }
 
@@ -50,7 +77,7 @@ impl LcdController {
             self.frame[self.cursor] = rgb565;
             self.cursor += 1;
             self.pixels += 1;
-            if self.cursor == self.frame.len() { self.frames += 1; }
+            if self.cursor == self.frame.len() { self.frames += 1; self.cursor = 0; }
         }
     }
 
