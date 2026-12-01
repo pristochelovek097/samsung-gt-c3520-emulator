@@ -144,15 +144,16 @@ impl LcdController {
             z.extend_from_slice(&raw[pos..pos + n]);
             pos += n;
         }
-        let mut adler = 1u32;
+        // Adler-32: a = 1 + Σ byte, b = Σ a (running), по модулю 65521.
+        // Раньше `b` накапливался из уже финального `a`, что давало верный
+        // результат только для полностью нулевого кадра (тогда a == 1).
+        let mut a = 1u32;
+        let mut b = 0u32;
         for byte in &raw {
-            adler = (adler + *byte as u32) % 65521;
+            a = (a + *byte as u32) % 65521;
+            b = (b + a) % 65521;
         }
-        let mut b2 = 0u32;
-        for byte in &raw {
-            b2 = (b2 + adler) % 65521;
-        }
-        z.extend_from_slice(&((b2 << 16) | adler).to_be_bytes());
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
 
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
