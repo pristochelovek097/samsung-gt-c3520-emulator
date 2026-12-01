@@ -350,6 +350,24 @@ fn main() {
             cpu.inject_irq();
             timer_irqs += 1;
         }
+        // Системный таймер 0x7000B000 (INTC src 18/25) → сервис RTKE-таймеров.
+        // Тик защёлкивается в модели независимо от состояния ядра, но IRQ
+        // выдаётся только когда его можно принять: IRQ разрешены (I=0), ядро не
+        // в режиме IRQ (0x12) и INTC свободен. Это исключает реентрантность
+        // обработчика (в отличие от ранней наивной модели, уводившей прошивку
+        // в фатальный self-loop 0xC03E0114).
+        if workarounds && from_main {
+            if i >= memory::TIMER_START && (i - memory::TIMER_START) % memory::TIMER_TICK == 0 {
+                cpu.mem.timer_advance();
+            }
+            if (cpu.cpsr & 0x80) == 0 && (cpu.cpsr & 0x1F) != 0x12 {
+                if let Some(src) = cpu.mem.timer_take_irq() {
+                    cpu.mem.set_mmio(0x7000_102C, src);
+                    cpu.inject_irq();
+                    timer_irqs += 1;
+                }
+            }
+        }
         // Вектор IRQ в ITCM может быть затёрт ядром — восстанавливаем.
         if from_main && cpu.mem.read32(0x18) == 0 {
             cpu.mem.write32(0x18, 0xE59F_F330);

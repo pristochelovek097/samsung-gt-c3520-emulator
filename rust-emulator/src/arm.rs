@@ -557,16 +557,32 @@ impl<'a> Arm<'a> {
             let opc2 = (insn >> 5) & 7;
             let rd = (insn >> 12) & 0xF;
             if bit(insn, 20) {
-                if crn == 9 && crm == 1 { self.r[rd as usize] = if opc2 == 1 { self.itcm_reg } else { self.dtcm_reg }; }
-                else if crn == 0 && crm == 0 {
-                    self.r[rd as usize] = match opc2 {
+                // MRC CP15. Для MRC с Rd=R15 (APSR_nzcv) результат идёт во
+                // флаги, а НЕ в PC — иначе `mrc p15,0,APSR_nzcv,c7,c14,3`
+                // (ожидание завершения операции с кэшем, цикл
+                // `...; bne self` в 0xC002A2A4) трактовался как ветвление на
+                // мусорный адрес `cp15[7]` и ядро «убегало» в 0xC9BD5520.
+                let v = if crn == 9 && crm == 1 {
+                    if opc2 == 1 { self.itcm_reg } else { self.dtcm_reg }
+                } else if crn == 0 && crm == 0 {
+                    match opc2 {
                         0 => 0x4106_9265,  // Main ID Register
                         1 => 0x1D11_2152,  // Cache Type Register
                         2 => 0x0001_0001,  // TCM Status Register
                         _ => self.cp15[0],
-                    };
+                    }
+                } else if crn == 7 && crm == 14 && opc2 == 3 {
+                    // «Test/clean DCache» статус: Z=1 — операция завершена
+                    // (кэш в эмуляторе не моделируется, она мгновенна).
+                    0x4000_0000
+                } else {
+                    self.cp15[crn as usize]
+                };
+                if rd == 15 {
+                    self.cpsr = (self.cpsr & 0x0FFF_FFFF) | (v & 0xF000_0000);
+                } else {
+                    self.r[rd as usize] = v;
                 }
-                else { self.r[rd as usize] = self.cp15[crn as usize]; }
             } else {
                 let v = self.read_reg(rd);
                 if crn == 9 && crm == 1 {

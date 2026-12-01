@@ -45,6 +45,8 @@ pub struct Memory {
     pub clock: u64,
     /// Общий DMA-контроллер PNX4910 (0x74008000).
     pub dma: DmaEngine,
+    /// Системный таймер PNX4910 (0x7000B000, INTC src 18/25).
+    pub timer: SysTimer,
 }
 
 /// Один канал DMA-контроллера `0x74008000`.
@@ -75,6 +77,38 @@ impl DmaEngine {
     pub fn new() -> Self { Self { ch: [DmaChannel::default(); 20] } }
 }
 
+/// Период модельного тика системного таймера `0x7000B000` в инструкциях
+/// эмуляции. Прошивка программирует каналы значением `0x7FFFFFFF`
+/// (свободнобегущий «максимум», см. `0xC0331B9C` → `0xC03DFCC4`) и больше их
+/// не перепрограммирует, поэтому аппаратная частота из образа не выводится.
+/// Значение подобрано эмпирически (см. `QMDC-ANALYSIS.md`): RTKE успевает
+/// планировать задачи, а прогон не срывается в фатальный self-loop `0xC03E0114`.
+pub const TIMER_TICK: u64 = 100_000;
+/// Шаг эмуляции, с которого модельный таймер начинает тикать. К этому моменту
+/// прошивка уже запрограммировала каналы 0 и 1 (шаги ~30k и ~5.81M) и
+/// зарегистрировала обработчики INTC src 18.
+pub const TIMER_START: u64 = 6_000_000;
+
+/// Системный таймер PNX4910 `0x7000B000` (INTC src 18 — каналы 0-4,
+/// src 25 — каналы 5-9).
+///
+/// Карта регистров восстановлена дизассемблером:
+/// драйвер `0xC03DFCC4` пишет ctrl `0x7000B000 + ch*0x20`, match `+4`, затем
+/// стартует канал битом `(ch+2)` в `0x7000B040`. ISR `0xC03826F4` (bank0)
+/// читает `0x7000B054` (status) & `0x7000B050` (enable) и вызывает
+/// `0xCA767FBC[ch]`; ISR `0xC0382728` (bank1) — `0x7000B05C`/`0x7000B058`.
+/// Callback'и `0xC01FD658..` дёргают сервис RTKE-таймеров `0xC0210248`.
+/// Каналы 2-4 в модели не используются: их слоты `0x40..0x5F` заняты
+/// глобальными регистрами (старт/enable/status).
+#[derive(Default)]
+pub struct SysTimer {
+    pub ctrl: [u32; 10],
+    pub matchv: [u32; 10],
+    pub armed: u32,   // маска запущенных каналов
+    pub enable: u32,  // маска разрешения прерываний
+    pub status: u32,  // защёлкнутые срабатывания
+}
+
 impl Memory {
     pub fn new(dir: &str) -> Self {
         Self {
@@ -93,6 +127,7 @@ impl Memory {
             trace_range: None, trace_step: 0, trace_value: None, trace_addr: None,
             dma_request: None, uart_tx: Vec::new(), clock: 0,
             dma: DmaEngine::new(),
+            timer: SysTimer::default(),
         }
     }
 
@@ -261,6 +296,102 @@ impl Memory {
         self.mmio.insert(0x7400_202C, 0x8000_0600);
     }
 
+    /// Канал системного таймера по адресу регистра: `(ch, offset)`.
+    /// Слоты каналов 2-4 (`0x40..0x5F`) заняты глобальными регистрами
+    /// (старт `0x7000B040`, enable/status `0x7000B050..5C`) и не выдаются.
+    #[inline]
+    fn timer_channel(addr: u32) -> Option<(usize, u32)> {
+        let a = addr & !3;
+        if !(0x7000_B000..0x7000_B140).contains(&a) { return None; }
+        let off = a & 0x1F;
+        if off != 0 && off != 4 { return None; }
+        let ch = ((a - 0x7000_B000) / 0x20) as usize;
+        if ch >= 10 || (2..5).contains(&ch) { return None; }
+        Some((ch, off))
+    }
+
+    /// Запись регистров системного таймера. Возвращает `true`, если адрес
+    /// принадлежит блоку `0x7000B000` и обработан здесь.
+    #[inline]
+    fn timer_write(&mut self, addr: u32, value: u32) -> bool {
+        let a = addr & !3;
+        if let Some((ch, off)) = Self::timer_channel(a) {
+            match off {
+                0x00 => self.timer.ctrl[ch] = value,
+                0x04 => self.timer.matchv[ch] = value,
+                _ => {}
+            }
+            self.mmio.insert(a, value);
+            return true;
+        }
+        match a {
+            // Старт каналов: бит `(ch+2)`; «разрешение» в железе поднимается
+            // вместе со стартом (прошивка не пишет enable-регистры).
+            0x7000_B040 => {
+                for ch in 0..10u32 {
+                    if value & (1 << (ch + 2)) != 0 {
+                        self.timer.armed |= 1 << ch;
+                        self.timer.enable |= 1 << ch;
+                    }
+                }
+                self.mmio.insert(a, value);
+                self.mmio.insert(0x7000_B050, self.timer.enable & 0x1F);
+                self.mmio.insert(0x7000_B058, (self.timer.enable >> 5) & 0x1F);
+                true
+            }
+            0x7000_B050 => {
+                self.timer.enable = (self.timer.enable & !0x1F) | (value & 0x1F);
+                self.mmio.insert(a, self.timer.enable & 0x1F);
+                true
+            }
+            0x7000_B058 => {
+                self.timer.enable = (self.timer.enable & !(0x1F << 5)) | ((value & 0x1F) << 5);
+                self.mmio.insert(a, (self.timer.enable >> 5) & 0x1F);
+                true
+            }
+            // Status — write-1-to-clear.
+            0x7000_B054 => {
+                self.timer.status &= !(value & 0x1F);
+                self.mmio.insert(a, self.timer.status & 0x1F);
+                true
+            }
+            0x7000_B05C => {
+                self.timer.status &= !((value & 0x1F) << 5);
+                self.mmio.insert(a, (self.timer.status >> 5) & 0x1F);
+                true
+            }
+            _ => {
+                if (0x7000_B000..0x7000_B140).contains(&a) {
+                    self.mmio.insert(a, value);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Продвинуть модельный системный таймер: сработавшие (запущенные и
+    /// разрешённые) каналы защёлкиваются в status. Один вызов — один «тик»
+    /// эмуляции (см. `TIMER_TICK`).
+    pub fn timer_advance(&mut self) {
+        let mask = self.timer.armed & self.timer.enable;
+        if mask == 0 { return; }
+        self.timer.status |= mask;
+        self.mmio.insert(0x7000_B054, self.timer.status & 0x1F);
+        self.mmio.insert(0x7000_B05C, (self.timer.status >> 5) & 0x1F);
+    }
+
+    /// Взять готовый к доставке источник таймера (`18` — bank0, `25` — bank1),
+    /// либо `None`. Реентрантность исключается в `main`-цикле состоянием CPSR
+    /// (I-бит), поэтому активный источник INTC здесь не проверяется.
+    pub fn timer_take_irq(&self) -> Option<u32> {
+        let pend = self.timer.status & self.timer.enable;
+        if pend & 0x1F != 0 { return Some(18); }
+        if pend & (0x1F << 5) != 0 { return Some(25); }
+        None
+    }
+
     #[inline]
     pub fn trace_write_value(&mut self, addr: u32, value: u32, width: u32) {
         let Some((lo, hi)) = self.trace_value else { return; };
@@ -361,6 +492,19 @@ impl Memory {
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(v) = self.dma_read(addr) { return v; }
         }
+        // Системный таймер: status (`0x7000B054` bank0 / `0x7000B05C` bank1)
+        // читается ISR-обработчиком `0xC03826F4`/`0xC0382728` и аппаратно
+        // самосбрасывается (прошивка эти регистры никогда не пишет).
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            let a = addr & !3;
+            if a == 0x7000_B054 || a == 0x7000_B05C {
+                let shift = if a == 0x7000_B054 { 0 } else { 5 };
+                let v = (self.timer.status >> shift) & 0x1F;
+                self.timer.status &= !(0x1F << shift);
+                self.mmio.insert(a, 0);
+                return v;
+            }
+        }
         // LSR UART: TX FIFO пуст, передатчик готов — прошивка не висит.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && (0x8000_0000..0x8000_1000).contains(&addr) && (addr & 0xFF) == 0x14 { return 0x60; }
@@ -451,6 +595,8 @@ impl Memory {
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             self.dma_snoop(addr, value);
             if (addr & !3) == 0x7000_4008 { self.dma_complete(value); }
+            // Системный таймер 0x7000B000 (INTC src 18/25).
+            if self.timer_write(addr, value) { return; }
         }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if addr == 0x7400_2020 { self.nand.on_data_write((value & 0xFF) as u8); }
@@ -469,6 +615,22 @@ impl Memory {
         // GiSPort: команда старта трансфера 0x7400213C=1 → статус завершения.
         if (addr & !3) == 0x7400_213C && (value & 0xFF) == 1 {
             self.mmio.insert(0x7400_202C, 0x8000_0600);
+        }
+        // INTC ack: write-1-to-clear активного источника. Диспетчер `0x10180`
+        // (ITCM, ARM) пишет `1<<src` в `0x70001034` (src<32) / `0x70001134`
+        // (src>=32). Подтверждение снимает активный source в `0x7000102C` и
+        // защёлкнутый pending таймера (src 18/25).
+        if (addr & !3) == 0x7000_1034 || (addr & !3) == 0x7000_1134 {
+            let active = *self.mmio.get(&0x7000_102C).unwrap_or(&0);
+            let base32 = if (addr & !3) == 0x7000_1034 { 0 } else { 32 };
+            for s in 0..32u32 {
+                if value & (1 << s) != 0 {
+                    let src = base32 + s;
+                    if src == active { self.mmio.insert(0x7000_102C, 0); }
+                }
+            }
+            self.mmio.insert(addr & !3, value);
+            return;
         }
         // INTC (0x70001000..0x70001050): записи прошивки в регистры подтверждения
         // должны обновлять ту же mmio-карту, откуда читается активный source.
