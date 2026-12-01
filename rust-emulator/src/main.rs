@@ -345,7 +345,7 @@ fn main() {
         // нулями при инициализации канала — восстанавливаем его перед BLX.
         // Периодический таймерный IRQ после 1M шагов (src0 → idx 0x40, безопасный).
         if timer_irq && from_main && i > 1_000_000 && (cpu.cpsr & 0x80) == 0
-            && (cpu.cpsr & 0x1F) != 0x12 && (i % 50_000) == 0 {
+            && (cpu.cpsr & 0x1F) != 0x12 && (i % 50_000) == 0 && cpu.irq_takeable() {
             cpu.mem.set_mmio(0x7000_102C, if workarounds { 0 } else { 17 });
             cpu.inject_irq();
             timer_irqs += 1;
@@ -356,13 +356,27 @@ fn main() {
         // в режиме IRQ (0x12) и INTC свободен. Это исключает реентрантность
         // обработчика (в отличие от ранней наивной модели, уводившей прошивку
         // в фатальный self-loop 0xC03E0114).
+        //
+        // Диспетчер исключения `0xC0A8EFE4` после входа переключается в
+        // системный режим и ЗАНОВО разрешает IRQ (`0xC03FE024`) ещё ДО вызова
+        // реального ISR (`0xC03B35DA`) и до INTC-ack. Если не учитывать
+        // «источник в обслуживании», таймерный IRQ переинжектируется на каждом
+        // таком шаге — шторм, переполняющий стек RTKE (страж `0xC9B61B20`) и
+        // дающий `Report_Error(1,0x22)`. Поэтому один источник отдаётся ядру
+        // один раз за генерацию статуса: `delivered` снимается, когда ISR
+        // прочитает статус (read-to-clear).
+        //
+        // Кроме того, IRQ принимается только на границе инструкции
+        // (`irq_takeable`): двухфазный Thumb-2 `BL` — это ещё не граница.
         if workarounds && from_main {
             if i >= memory::TIMER_START && (i - memory::TIMER_START) % memory::TIMER_TICK == 0 {
                 cpu.mem.timer_advance();
             }
-            if (cpu.cpsr & 0x80) == 0 && (cpu.cpsr & 0x1F) != 0x12 {
+            if !cpu.mem.timer.delivered && (cpu.cpsr & 0x80) == 0 && (cpu.cpsr & 0x1F) != 0x12
+                && cpu.irq_takeable() {
                 if let Some(src) = cpu.mem.timer_take_irq() {
                     cpu.mem.set_mmio(0x7000_102C, src);
+                    cpu.mem.timer.delivered = true;
                     cpu.inject_irq();
                     timer_irqs += 1;
                 }
@@ -414,7 +428,7 @@ fn main() {
         // Вызов callback'а прошивкой消费ирует завершение — снимаем бит 10.
         if from_main && workarounds {
             if cpu.mem.nand.irq_delay > 0 { cpu.mem.nand.irq_delay -= 1; }
-            if cpu.mem.nand.irq_delay == 0 && cpu.mem.nand.irq_pending {
+            if cpu.mem.nand.irq_delay == 0 && cpu.mem.nand.irq_pending && cpu.irq_takeable() {
                 cpu.mem.nand.irq_pending = false;
                 cpu.mem.nand.irq_servicing = true;
                 cpu.mem.set_mmio(0x7000_102C, 17);

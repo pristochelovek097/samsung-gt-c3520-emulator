@@ -404,16 +404,30 @@ impl<'a> Arm<'a> {
         self.shift(value, (insn >> 5) & 3, amount)
     }
 
+    /// Граница инструкции: внешний асинхронный IRQ можно принять только здесь.
+    /// Двухфазная трансляция Thumb-2 (`thumb_bl_pending`) — это середина
+    /// 32-битной инструкции, а не граница. Если принять IRQ между её
+    /// половинами, обработчик (Thumb-код RTKE) сбросит `thumb_bl_pending`, и
+    /// вторая половина декодируется как отдельная 16-битная инструкция —
+    /// `BL` теряется (напр. пропуск аллокации SDIO по 0xC005DBEC → assert
+    /// `pSdioCtxt->checkPattern` → экран «Blocking Defence»).
+    pub fn irq_takeable(&self) -> bool {
+        !self.halted && !self.thumb_bl_pending
+    }
+
     /// Вектор IRQ прошивки (0xC0A96454) начинается с `sub lr, lr, #4`:
     /// обработчик ожидает аппаратное LR_irq = адрес_возобновления + 4.
     /// `r[15]` здесь — адрес ещё не выполненной инструкции, поэтому передаём
     /// +4, иначе обработчик вернётся на 4 байта раньше и повторно выполнит
     /// предыдущую инструкцию (например `movs r4,r0` по 0xC035CB62).
-    pub fn inject_irq(&mut self) {
-        if !self.halted {
-            let pc = self.r[15].wrapping_add(4);
-            self.raise_irq(pc);
+    /// Возвращает `false`, если инжекция отложена (см. `irq_takeable`).
+    pub fn inject_irq(&mut self) -> bool {
+        if !self.irq_takeable() {
+            return false;
         }
+        let pc = self.r[15].wrapping_add(4);
+        self.raise_irq(pc);
+        true
     }
 
     pub fn step(&mut self, trace: bool) {

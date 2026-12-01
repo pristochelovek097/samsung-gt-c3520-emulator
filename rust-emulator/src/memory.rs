@@ -107,6 +107,13 @@ pub struct SysTimer {
     pub armed: u32,   // маска запущенных каналов
     pub enable: u32,  // маска разрешения прерываний
     pub status: u32,  // защёлкнутые срабатывания
+    /// Источник уже отдан ядру и находится «в обслуживании»: повторно не
+    /// инжектируется, пока ISR не прочитает статус (read-to-clear). Это
+    /// моделирует INTC in-service: обработчик `0xC0A8EFE4` переключается в
+    /// системный режим и разрешает IRQ до INTC-ack, поэтому без защёлки
+    /// таймерный IRQ переинжектировался бы каждый шаг (шторм → переполнение
+    /// стека → `Report_Error(1,0x22)`).
+    pub delivered: bool,
 }
 
 impl Memory {
@@ -516,6 +523,9 @@ impl Memory {
                 let shift = if a == 0x7000_B054 { 0 } else { 5 };
                 let v = (self.timer.status >> shift) & 0x1F;
                 self.timer.status &= !(0x1F << shift);
+                // ISR прочитал статус — источник можно отдавать ядру снова
+                // (только когда все защёлкнутые биты сняты).
+                if self.timer.status == 0 { self.timer.delivered = false; }
                 self.mmio.insert(a, 0);
                 return v;
             }
