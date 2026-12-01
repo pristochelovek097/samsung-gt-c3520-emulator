@@ -291,6 +291,21 @@ impl Memory {
                 self.lcd.write(0x7400_2020, w);
             }
         }
+        if n == 12 {
+            // Канал 12 — трансфер кадра панели (0xC0449BE0): count в байтах,
+            // RGB565. Прошивка один раз ставит полный кадр 240*320*2=0x25800
+            // (src=0xC27ED978). Устройство выдаёт его построчно на панель;
+            // завершение поднимает биты 9/10 статуса GiSPort, по которым ISR
+            // 0xC041B2F8 закрывает кадр и запускает следующий.
+            let bytes = ch.count as usize;
+            let words = (bytes / 4).min(240 * 320 / 2);
+            for k in 0..words {
+                let w = self.read32_raw(ch.src.wrapping_add((k as u32) * 4));
+                self.lcd.push((w & 0xFFFF) as u16);
+                self.lcd.push((w >> 16) as u16);
+            }
+            self.lcd.transfer_done();
+        }
         self.dma.ch[n].status |= 0xC0; // биты [7:6] = 3
         self.dma.ch[n].count = 0;
         self.mmio.insert(0x7400_202C, 0x8000_0600);
@@ -550,15 +565,17 @@ impl Memory {
                 }
                 if addr == 0x7400_202C {
                     let base = *self.mmio.get(&0x7400_202C).unwrap_or(&0x8000_0200);
-                    if self.nand.irq_servicing { return base | 0x600; }
-                    if self.nand.pio_remaining > 0 { return (base & !0x400) | 0x200; }
-                    return base | 0x600;
+                    let lcd = self.lcd.status_bits();
+                    if self.nand.irq_servicing { return base | 0x600 | lcd; }
+                    if self.nand.pio_remaining > 0 { return (base & !0x400) | 0x200 | lcd; }
+                    return base | 0x600 | lcd;
                 }
             }
         }
         if addr == 0x7400_202C {
-            if self.nand.pio_remaining > 0 || self.nand.pio_done { return self.nand.read(addr); }
-            return *self.mmio.get(&addr).unwrap_or(&0x8000_0200);
+            let v = if self.nand.pio_remaining > 0 || self.nand.pio_done { self.nand.read(addr) }
+                    else { *self.mmio.get(&addr).unwrap_or(&0x8000_0200) };
+            return v | self.lcd.status_bits();
         }
         if (addr ^ crate::nand::BASE) & !0xFFFF == 0 {
             self.io_seen.entry(addr & !3).or_insert((1, 0)).0 += 1;
@@ -600,7 +617,14 @@ impl Memory {
         }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if addr == 0x7400_2020 { self.nand.on_data_write((value & 0xFF) as u8); }
-            if addr == 0x7400_202C { self.nand.on_status_write(value); }
+            if addr == 0x7400_202C {
+                self.nand.on_status_write(value);
+                // Ack кадра: драйвер возвращает прочитанное значение в
+                // 0x7400202C → write-1-to-clear битов 9/10.
+                self.lcd.status_write(value);
+            }
+            // 0x74002030 — отдельный ack ISR кадра.
+            if addr == 0x7400_2030 { self.lcd.status_ack(); }
             // Периферия 0x7E000000: файл регистров.
             if (0x7E00_0000..0x7E00_2000).contains(&(addr & !3)) {
                 self.mmio.insert(addr & !3, value);

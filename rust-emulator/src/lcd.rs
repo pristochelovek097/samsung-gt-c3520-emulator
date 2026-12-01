@@ -31,18 +31,41 @@ pub struct LcdController {
     /// Сырые 32-битные слова, отправленные в порт данных 0x74002020.
     pub stream: Vec<u32>,
     pub writes: Vec<(u32, u32)>, // последние записи для логов
+    /// Защёлкнутый статус GiSPort `0x7400202C`: бит 9 (0x200) — трансфер
+    /// завершён, бит 10 (0x400) — данные готовы. Драйвер панели опрашивает
+    /// оба бита (0xC033C640..0xC033C6A6), а ISR `0xC041B2F8` завершает кадр,
+    /// когда оба выставлены; подтверждение — запись прочитанного значения в
+    /// `0x7400202C` (write-1-to-clear) и `0` в `0x74002030`.
+    pub status: u32,
 }
 
 impl LcdController {
     pub fn new() -> Self {
         Self { frame: vec![0; 240 * 320], cursor: 0, ctrl: 0,
-               commands: 0, pixels: 0, frames: 0, stream: Vec::new(), writes: Vec::new() }
+               commands: 0, pixels: 0, frames: 0, stream: Vec::new(), writes: Vec::new(),
+               status: 0 }
     }
 
     pub fn reset(&mut self) {
         self.cursor = 0; self.ctrl = 0; self.commands = 0;
         self.pixels = 0; self.frames = 0; self.frame.fill(0); self.stream.clear();
+        self.status = 0;
     }
+
+    /// Устройство завершило трансфер панели: «готово» (0x200) + «данные
+    /// готовы» (0x400). Вызывается по завершении DMA канала панели и по
+    /// команде `0x7400213C=1`. Именно эти биты ждёт ISR кадра.
+    pub fn transfer_done(&mut self) { self.status |= 0x600; }
+
+    /// Биты готовности для чтения `0x7400202C` (не изменяют состояние).
+    pub fn status_bits(&self) -> u32 { self.status & 0x600 }
+
+    /// Запись в статус `0x7400202C`: write-1-to-clear (драйвер пишет обратно
+    /// прочитанное значение, снимая биты 9/10).
+    pub fn status_write(&mut self, value: u32) { self.status &= !(value & 0x600); }
+
+    /// Подтверждение `0x74002030`: снимает защёлкнутый статус.
+    pub fn status_ack(&mut self) { self.status &= !0x600; }
 
     pub fn write(&mut self, addr: u32, value: u32) {
         if self.writes.len() < 4096 { self.writes.push((addr, value)); }
