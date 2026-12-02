@@ -47,6 +47,16 @@ pub struct Memory {
     pub dma: DmaEngine,
     /// Системный таймер PNX4910 (0x7000B000, INTC src 18/25).
     pub timer: SysTimer,
+    /// Аппаратный OS-таймер PNX4910 (0x30010000, INTC src 2).
+    pub ost: Ost,
+    /// Клавиатурный контроллер KPC (0x70011000, группы по 0x40). FIFO
+    /// кодов клавиш `+0x2C` читается с очисткой; `0x80` — «пусто» (так его
+    /// опрашивают диспетчеры `0xC03A9ECC`/`0xC03A9F10`). Маски `+0x04`
+    /// (released), `+0x0C` (pressed), `+0x10` (key-state) живут в `mmio`.
+    pub kpc_fifo: [u32; 2],
+    /// Power/PMU-блок `0x70008000`: защёлкнутое значение регистра запроса
+    /// питания `+0x30`, отдаваемое как статус готовности `+0x34`.
+    pub power_ready: u32,
 }
 
 /// Один канал DMA-контроллера `0x74008000`.
@@ -88,6 +98,39 @@ pub const TIMER_TICK: u64 = 100_000;
 /// прошивка уже запрограммировала каналы 0 и 1 (шаги ~30k и ~5.81M) и
 /// зарегистрировала обработчики INTC src 18.
 pub const TIMER_START: u64 = 6_000_000;
+
+/// Период модельного OST-тика (INTC src 2) в инструкциях эмуляции. OST — это
+/// аппаратный счётчик OS-периодов блока `0x30010000`: обработчик слота 0 читает
+/// `[0x300106E0]` и вычисляет по нему число OS-тиков (`0xC0387B80`:
+/// `tick_arg = 2*(counter+1)+[0xCA2CCDFC]`). Значение подобрано эмпирически
+/// (аппаратная частота OST из образа не выводится — счётчик снаружи; см.
+/// `QMDC-ANALYSIS.md`), аналогично `TIMER_TICK`.
+pub const OST_TICK: u64 = 100_000;
+/// Шаг эмуляции, с которого OST начинает тикать. К этому моменту clock-init
+/// (`0xC03A40B0`) уже зарегистрировал INTC src 2 → слот 0 (обработчик
+/// `0xC036879E` → `0xC037D0B4`), см. рантайм-карту `[SRCTB]`.
+pub const OST_START: u64 = 6_000_000;
+/// Число аппаратных периодов OST до выставления запроса: счётчик `[0x300106E0]`
+/// насыщается на этом значении, а `pending` выставляется на каждом периоде.
+pub const OST_PERIOD: u16 = 1;
+
+/// Аппаратный OS-таймер PNX4910 (блок `0x30010000`, INTC src 2).
+///
+/// Счётчик `[0x300106E0]` (`0x300106C0+0x20`) — аппаратный, свободно-бегущий:
+/// прошивка его НИКОГДА не пишет (см. инструментацию MMIO/`[WATCH]`), только
+/// читает. В загруженном образе весь регион `0x30010000..0x30014000` нулевой,
+/// поэтому прежняя RAM-модель держала счётчик на 0 и INTC-источник 2 не
+/// приходил никогда (`[OSTICK] tickdisp=0`). Модель наращивает счётчик от
+/// эмулируемого времени и по ack (запись бита 2 в `0x70001034`) сбрасывает его.
+#[derive(Default)]
+pub struct Ost {
+    pub counter: u16,
+    pub pending: bool,
+    /// Источник уже отдан ядру и находится «в обслуживании»: повторно не
+    /// инжектируется до INTC-ack, иначе диспетчер (переразрешающий IRQ ещё до
+    /// ack) сгенерировал бы шторм, как это было с системным таймером.
+    pub delivered: bool,
+}
 
 /// Системный таймер PNX4910 `0x7000B000` (INTC src 18 — каналы 0-4,
 /// src 25 — каналы 5-9).
@@ -135,6 +178,9 @@ impl Memory {
             dma_request: None, uart_tx: Vec::new(), clock: 0,
             dma: DmaEngine::new(),
             timer: SysTimer::default(),
+            ost: Ost::default(),
+            kpc_fifo: [0x80, 0x80],
+            power_ready: 0,
         }
     }
 
@@ -414,6 +460,54 @@ impl Memory {
         None
     }
 
+    /// Продвинуть модельный OS-таймер: счётчик `[0x300106E0]` насыщается на
+    /// `OST_PERIOD`, выставляется запрос (pending). Один вызов — один «период»
+    /// эмуляции (см. `OST_TICK`).
+    pub fn ost_advance(&mut self) {
+        if self.ost.counter < OST_PERIOD { self.ost.counter += 1; }
+        self.ost.pending = true;
+    }
+
+    /// Взять запрос OST (INTC src 2), либо `None`. Как и у системного таймера,
+    /// реентрантность исключается состоянием CPSR в главном цикле.
+    pub fn ost_take_irq(&self) -> Option<u32> {
+        if self.ost.pending { Some(2) } else { None }
+    }
+
+    /// KPC `0x70011000`: чтение FIFO кода клавиши `+0x2C` (группа 0) /
+    /// `+0x6C` (группа 1). Аппаратура отдаёт код и очищает запись; пустая
+    /// очередь возвращает `0x80` (диспетчеры `0xC03A9ECC`/`0xC03A9F10`
+    /// трактуют `>>2 >= 32` как конец).
+    #[inline]
+    pub fn kpc_read(&mut self, addr: u32) -> Option<u32> {
+        let a = addr & !3;
+        let g = match a {
+            0x7001_102C => 0usize,
+            0x7001_106C => 1usize,
+            _ => return None,
+        };
+        let v = self.kpc_fifo[g];
+        self.kpc_fifo[g] = 0x80;
+        Some(v)
+    }
+
+    /// Нажатие клавиши KPC: код `key` (0..61) кладётся в FIFO своей группы,
+    /// в маске нажатых `+0x0C` выставляется бит, в маске отпущенных `+0x04`
+    /// снимается, состояние `+0x10` выставляется. Аппаратный IRQ-источник
+    /// группы 0 — INTC src 20 (регистрация `0xC02C6504` → idx 21).
+    pub fn kpc_press(&mut self, key: u32) {
+        let g = ((key >> 5) & 1) as usize;
+        let base = 0x7001_1000 + (g as u32) * 0x40;
+        let bit = 1u32 << (key & 31);
+        let pressed = self.mmio.get(&(base + 0x0C)).copied().unwrap_or(0) | bit;
+        self.mmio.insert(base + 0x0C, pressed);
+        let released = self.mmio.get(&(base + 0x04)).copied().unwrap_or(0) & !bit;
+        self.mmio.insert(base + 0x04, released);
+        let state = self.mmio.get(&(base + 0x10)).copied().unwrap_or(0) | bit;
+        self.mmio.insert(base + 0x10, state);
+        self.kpc_fifo[g] = (key & 0x1F) << 2;
+    }
+
     #[inline]
     pub fn trace_write_value(&mut self, addr: u32, value: u32, width: u32) {
         let Some((lo, hi)) = self.trace_value else { return; };
@@ -510,6 +604,10 @@ impl Memory {
     #[inline]
     pub fn read32(&mut self, addr: u32) -> u32 {
         self.trace_access(addr, false, 0, 4);
+        // Клавиатурный контроллер KPC: FIFO кода клавиши читается с очисткой.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(v) = self.kpc_read(addr) { return v; }
+        }
         // Общий DMA-контроллер 0x74008000.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(v) = self.dma_read(addr) { return v; }
@@ -549,6 +647,28 @@ impl Memory {
         // этому адресу никогда не пишет. Модель штатного регистра устройства.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && (addr & !3) == 0x7D00_0FFC { return 0x0000_3600; }
+        // Power/PMU-блок `0x70008000`: регистр готовности питания `+0x34`
+        // отражает маску, записанную в `+0x30`. Обработчик `0xC00258E4`
+        // (per-OST-tick) пишет `+0x30 = 0x41e` и следом проверяет
+        // `(0x41e & ~[0x70008034]) != 0` — при нуле уходит в
+        // `Report_Error(1,0x3d)` и power-off `0xC03E00E4`. В железе `+0x34` —
+        // статус готовности рельсов от power-блока (модель: echo `+0x30`);
+        // регистр фолтов `+0x08` остаётся нулевым.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (addr & !3) == 0x7000_8034 { return self.power_ready; }
+        // PMU/RTC-таймер `0x78007000`: `+0x18` — свободно-бегущий 16-битный
+        // счётчик. Прошивка его никогда не пишет (сплошная MMIO-проба:
+        // 249850 чтений, 0 записей) и использует как базу задержек/таймаутов
+        // (`0xC0020E98`, `0xC0020F00`: `deadline = ([0x78007018]+0x32)&0xffff`,
+        // выход при `counter > deadline`). Блок программируется как таймер
+        // (`0x102C0`: `+0x08=5000`, `+0x28=23`, `+0x04` — enable). Модель
+        // свободно-бегущего счётчика в классе уже смоделированного `0x70017040`.
+        // Предделитель: `+0x28=23` → делитель 24. Проверено замером
+        // `sys_clockmgt` (0x965): критическая секция ~172 инструкции; при
+        // 1 тик/инструкцию `elapsed=172` заваливает perf-ассерт `< 50`, при
+        // делителе 24 — ~7 тиков, ассерт проходит.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (addr & !3) == 0x7800_7018 { return ((self.clock / 24) & 0xFFFF) as u32; }
         // Периферия 0x7E000000: файл регистров. Командный бит 1 в 0x7E000140 —
         // самосбрасываемый (устройство мгновенно завершает команду), поэтому
         // на чтении он снят.
@@ -621,7 +741,9 @@ impl Memory {
         }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
             self.dma_snoop(addr, value);
-            if (addr & !3) == 0x7000_4008 { self.dma_complete(value); }
+            if (addr & !3) == 0x7000_4008 {
+                self.dma_complete(value);
+            }
             // Системный таймер 0x7000B000 (INTC src 18/25).
             if self.timer_write(addr, value) { return; }
         }
@@ -661,6 +783,12 @@ impl Memory {
                 if value & (1 << s) != 0 {
                     let src = base32 + s;
                     if src == active { self.mmio.insert(0x7000_102C, 0); }
+                    // Ack OST (src 2): аппаратура сбрасывает счётчик и запрос.
+                    if src == 2 {
+                        self.ost.counter = 0;
+                        self.ost.pending = false;
+                        self.ost.delivered = false;
+                    }
                 }
             }
             self.mmio.insert(addr & !3, value);
@@ -688,6 +816,21 @@ impl Memory {
             let p = self.page_mut(0x3001_0515);
             p[0x515] = 1;
         }
+        // Power/PMU-блок `0x70008000`: запись маски питания в `+0x30`
+        // защёлкивается и отдаётся как статус готовности в `+0x34`
+        // (см. чтение `0x70008034` выше). Модель мгновенной готовности, как и
+        // VPS-флаг `[0x30010515]`.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+            && (addr & !3) == 0x7000_8030 {
+            self.power_ready = value;
+        }
+        // Power/PMU-блок `0x70008000`: `+0x04` — регистр команды, бит 8
+        // («занято/выполняется») аппаратура снимает по завершении. Модель
+        // мгновенного завершения: сохраняем команду без бита занятости.
+        // Иначе busy-wait `0xC0020EA4` (ждущий `[0x78007018]` либо снятия
+        // бита 8) крутится вечно и LCD-инициализация не идёт дальше.
+        let value = if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+            && (addr & !3) == 0x7000_8004 { value & !0x100 } else { value };
         let old = if self.watch_addr != 0 || self.code_watch_enabled { self.read32_raw(addr) } else { 0 };
         self.note_write(addr & !3, old, value);
         if ((addr >= 0x7800_0000 && addr < 0x7802_0000) || (addr >= 0x7000_0000 && addr < 0x7002_0000))
@@ -719,6 +862,13 @@ impl Memory {
     #[inline]
     pub fn read16(&mut self, addr: u32) -> u32 {
         self.trace_access(addr, false, 0, 2);
+        // OST: аппаратный счётчик OS-периодов `[0x300106E0]` читает обработчик
+        // INTC src 2 (веньер `0xC03C8BF0` → `0xC00206BC`: `ldrh [0x300106C0+0x20]`).
+        // В образе регион нулевой и софт его не пишет — отдаём модельный счётчик.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+           && (addr & !1) == 0x3001_06E0 {
+            return self.ost.counter as u32;
+        }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && self.nand.active && addr == 0x7400_2020 && self.nand.pio_remaining >= 2 {
             let b0 = self.nand.read(crate::nand::BASE) & 0xFF;
@@ -803,6 +953,19 @@ impl Memory {
         if let Some((bank, o)) = self.flat_idx(addr) {
             let s = match bank { 0 => &mut self.itcm, 1 => &mut self.dram, _ => &mut self.sram };
             s[o] = value as u8;
+            return;
+        }
+        // Mailbox внешнего агента `0x104007A0`: прошивка (дисплей/PMU,
+        // `0xC0020E6C`) пишет команду `0x5f` в поля `+0x06`/`+0x12` и ждёт,
+        // что при следующем опросе поле снова ноль (агент «потребил» запрос).
+        // Внешний агент не моделируется, поэтому команду считаем мгновенно
+        // потреблённой: запись `0x5f` защёлкивается как 0. Это снимает вечный
+        // спин `0xC0020F00..0xF0E` (mailbox-wait) без PC-хуков.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+            && (value & 0xFF) == 0x5F
+            && (addr & 1) == 0
+            && ((addr & !1) == 0x1040_07B2 || (addr & !1) == 0x1040_07A6) {
+            self.page_mut(addr)[(addr & 4095) as usize] = 0;
             return;
         }
         self.page_mut(addr)[(addr & 4095) as usize] = value as u8;

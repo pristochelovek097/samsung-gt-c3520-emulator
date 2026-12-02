@@ -244,8 +244,6 @@ fn main() {
     let mut bootmode_done = false;
     let mut irq_injected = false;
     let mut sys_open_count = 0u64;
-    let mut fmt_iters = 0u32;
-    let mut fmt_bailed = false;
     let mut out_iters = 0u32;
     let mut re_count = 0u32;
     let mut timer_irqs = 0u64;
@@ -324,17 +322,6 @@ fn main() {
             if lr & 1 != 0 { cpu.cpsr |= 0x20; cpu.r[15] = lr & !1; }
             else { cpu.cpsr &= !0x20; cpu.r[15] = lr & !3; }
         }
-        // Log_Printf: источник символов застрял
-        if from_main && pc == 0xC046_B534 { fmt_iters = 0; fmt_bailed = false; }
-        if from_main && pc == 0xC046_B548 && !fmt_bailed {
-            fmt_iters += 1;
-            if fmt_iters > 2 {
-                fmt_bailed = true;
-                cpu.r[6] = 0;
-                cpu.r[15] = 0xC046_B560;
-                println!("[FMTBAIL] step={} lr={:08x} iters={}", i, cpu.r[14], fmt_iters);
-            }
-        }
         // Повреждённый указатель функции вывода в	ctxе:.return по эпилогу
         if from_main && (0xC9AF_D000..0xC9AF_D900).contains(&pc) && (cpu.cpsr & 0x20) == 0 {
             cpu.cpsr |= 0x20;
@@ -379,6 +366,26 @@ fn main() {
                     cpu.mem.timer.delivered = true;
                     cpu.inject_irq();
                     timer_irqs += 1;
+                }
+            }
+        }
+        // OS-таймер (INTC src 2): аппаратный счётчик OS-периодов блока
+        // `0x30010000`, который прошивка только читает (`[0x300106E0]`).
+        // Обработчик слота 0 ведёт OS-тик `0xC03AA3CC`, пробуждающий спящие
+        // задачи/таймеры. Без него `tickdisp=0` и UI не рисуется. Тик
+        // защёлкивается в модели, IRQ выдаётся только когда ядро готово
+        // (I=0, не в режиме IRQ, граница инструкции); ack src 2 сбрасывает
+        // запрос (см. `memory.rs`), что исключает шторм.
+        if workarounds && from_main {
+            if i >= memory::OST_START && (i - memory::OST_START) % memory::OST_TICK == 0 {
+                cpu.mem.ost_advance();
+            }
+            if !cpu.mem.ost.delivered && (cpu.cpsr & 0x80) == 0 && (cpu.cpsr & 0x1F) != 0x12
+                && cpu.irq_takeable() {
+                if let Some(src) = cpu.mem.ost_take_irq() {
+                    cpu.mem.set_mmio(0x7000_102C, src);
+                    cpu.mem.ost.delivered = true;
+                    cpu.inject_irq();
                 }
             }
         }
