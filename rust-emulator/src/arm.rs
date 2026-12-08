@@ -617,6 +617,16 @@ impl<'a> Arm<'a> {
         if bits == 0 || bits == 1 {
             let opcode = (insn >> 21) & 0xF;
             let s = bit(insn, 20);
+            // CLZ Rd, Rm (ARMv5): cond 00010110 1111 Rd 1111 0001 Rm.
+            // Без него __udivmoddi4 получал clz=0, сдвигал делитель на 0
+            // и возвращал дивиденд вместо частного (см. sleep-таймауты).
+            if (insn & 0x0FFF_0FF0) == 0x016F_0F10 {
+                let rd = (insn >> 12) & 0xF;
+                let rm = insn & 0xF;
+                let v = self.read_reg(rm);
+                self.write_reg(rd, v.leading_zeros());
+                return;
+            }
             // SMULBB/SMULBT/SMULTB/SMULTT (ARMv5TE):
             //   cond 00010110 Rd 0000 Rs 1 y x 0 Rm — маска 0x0FF00090 == 0x01600080.
             // Без этого декода инструкция проваливается в ALU-ветку (opcode 11 = CMN),
@@ -657,7 +667,47 @@ impl<'a> Arm<'a> {
                 if s { self.set_nz(res); }
                 return;
             }
-            let multiply = (insn & 0x0F00_0090) == 0x0000_0090;
+            // UMULL/UMLAL/SMULL/SMLAL (64-битное умножение, ARMv4+):
+            //   cond 00001 U A S RdHi RdLo Rs 1001 Rm
+            // Без этого декода инструкция проваливалась в 32-битный MUL/MLA
+            // (маска 0x0F000090 совпадала), из-за чего __aeabi_lmul /
+            // __aeabi_uldivmod считали мусор, а таймауты ОС становились
+            // «бесконечными» (sleep-дельта 0x57800000000).
+            if (insn & 0x0F80_00F0) == 0x0080_0090 {
+                let signed = bit(insn, 22);
+                let accumulate = bit(insn, 21);
+                let s = bit(insn, 20);
+                let rd_hi = (insn >> 16) & 0xF;
+                let rd_lo = (insn >> 12) & 0xF;
+                let rs = (insn >> 8) & 0xF;
+                let rm = insn & 0xF;
+                let a = self.read_reg(rm);
+                let b = self.read_reg(rs);
+                let (lo, hi) = if signed {
+                    let p = (a as i32 as i64).wrapping_mul(b as i32 as i64);
+                    (p as u32, (p >> 32) as u32)
+                } else {
+                    let p = (a as u64).wrapping_mul(b as u64);
+                    (p as u32, (p >> 32) as u32)
+                };
+                let (mut lo, mut hi) = (lo, hi);
+                if accumulate {
+                    let old_lo = self.read_reg(rd_lo);
+                    let old_hi = self.read_reg(rd_hi);
+                    let sum = (((old_hi as u64) << 32) | old_lo as u64)
+                        .wrapping_add(((hi as u64) << 32) | lo as u64);
+                    lo = sum as u32;
+                    hi = (sum >> 32) as u32;
+                }
+                self.write_reg(rd_lo, lo);
+                self.write_reg(rd_hi, hi);
+                if s {
+                    if bit(hi, 31) { self.cpsr |= 1 << 31; } else { self.cpsr &= !(1 << 31); }
+                    if (hi | lo) == 0 { self.cpsr |= 1 << 30; } else { self.cpsr &= !(1 << 30); }
+                }
+                return;
+            }
+            let multiply = (insn & 0x0F80_00F0) == 0x0000_0090;
             if multiply {
                 let rd = (insn >> 16) & 0xF;   // приёмник
                 let rn = (insn >> 12) & 0xF;   // слагаемое (addend), не портится
