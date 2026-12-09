@@ -245,6 +245,8 @@ fn main() {
     let mut irq_injected = false;
     let mut sys_open_count = 0u64;
     let mut out_iters = 0u32;
+    let mut factory_map_done = false;
+    let mut factory_boot0_done = false;
     let mut re_count = 0u32;
     let mut timer_irqs = 0u64;
     let mut dump_seen = false;
@@ -277,10 +279,27 @@ fn main() {
         cpu.mem.watch_pc = pc;
         cpu.mem.trace_step = i;
         cpu.mem.clock = i as u64;
-        // WORKAROUND: простите за костыль, без него table[0] остаётся 0 и эмуляция застревает на шаге 876537
-        if from_main && workarounds && i > 876_400 {
-            let p = cpu.va2pa(0xC9EF_5B34);
-            cpu.mem.write32(p, 0x3E9);
+        // Модель factory-форматированного BML: базовый logical->physical маппинг.
+        // Нативный парсер 0xC00A231C (вызывается из 0xC007A528) обнуляет карту и
+        // применяет только резерв/бэд-ремапы; базовую таблицу на реальном
+        // устройстве создаёт factory-форматирование NAND, и в update-образе .smd
+        // её нет (прошивка не восстанавливает — проверено дизасмом + 200M-трейсом).
+        // Блок 0 нужен уже во время mount (0xC0095D0C).
+        if from_main && workarounds && !factory_boot0_done && pc == 0xC00A_233A {
+            factory_boot0_done = true;
+            let pa = cpu.va2pa(0xC9EF_5B34);
+            cpu.mem.write32(pa, 0x3E9);
+        }
+        // Полная factory-карта — сразу после возврата mount, чтобы не менять
+        // поведение boot-init (0xC0060164), который идёт до него.
+        if from_main && workarounds && !factory_map_done && pc == 0xC009_5D6E {
+            factory_map_done = true;
+            let entries = cpu.mem.nand.factory_map();
+            for &(logical, physical) in &entries {
+                let pa = cpu.va2pa(0xC9EF_5B34u32.wrapping_add(logical * 4));
+                cpu.mem.write32(pa, physical);
+            }
+            if !quiet { eprintln!("[BMLMAP] factory map installed: {} entries", entries.len()); }
         }
         if i == 1000 { cpu.mem.code_watch_enabled = true; cpu.mem.text_readonly = true; }
         if i == 421_000_000 { cpu.mem.pt_watch_enabled = true; }

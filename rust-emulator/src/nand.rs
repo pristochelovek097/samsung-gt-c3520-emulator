@@ -32,6 +32,9 @@ pub struct NandController {
     efsparti: Vec<(u32, u32, u32)>,
     /// Диапазоны, загруженные из .cla (упакованные образы разделов).
     cla_ranges: Vec<(u32, u32)>,
+    /// FAT-образы пользовательских томов FS_1..4, положенные по смещениям .ptt
+    /// (a=0x1320000, b=0x3F60000, c=0x5460000, d=0x6E00000).
+    fs_ranges: Vec<(u32, Vec<u8>)>,
 }
 
 impl NandController {
@@ -39,7 +42,7 @@ impl NandController {
         let mut n = Self {
             sparse: Vec::new(), fifo: [0; 2112], command: 0xFF,
             column: 0, row: 0, fifo_pos: 0, status14: 3, pio_remaining: 0, pio_done: false, irq_pending: false, active: false, irq_delay: 0, irq_servicing: false, nand_cmd: 0, id_idx: 0,
-            smd_pages: Vec::new(), smd_spare: Vec::new(), smd_count: 0, efsparti: Vec::new(), cla_ranges: Vec::new(),
+            smd_pages: Vec::new(), smd_spare: Vec::new(), smd_count: 0, efsparti: Vec::new(), cla_ranges: Vec::new(), fs_ranges: Vec::new(),
         };
         let bin = Path::new(dir).join("C3520XFLJ1_BIN");
         // Блок 0: честная таблица разделов EFSPARTI из factory-дампа .smd.
@@ -102,12 +105,18 @@ impl NandController {
         // Страница BML собирается только из реальных 12 записей EFSPARTI (base 0x144).
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) && !n.efsparti.is_empty() {
             let mut page = vec![0xFFu8; 0x800];
+            // Нативный формат BML-заголовка (0x68 байт), подтверждён по коду:
+            //   читатель 0xC0064C68 копирует с блока ровно 0x68 байт в 0xC9EF5ACC;
+            //   валидатор 0xC007A528 проверяет [0]==[0x64]==0x01020304,
+            //   count=[8] в 1..=0x16 и Σ(0..0x67) ≡ 0 (mod 256).
+            //   писатель 0xC06362F4 кладёт контрольную сумму именно в [4].
             page[0..4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
-            page[8..12].copy_from_slice(&0x15u32.to_le_bytes()); // 21 запись карты; байт 0x60 — контрольная сумма
-            for i in 0..21u32 {
-                let v = (0u32).wrapping_sub(0x3EA + i);
-                page[0x0C + (i as usize)*4..0x10 + (i as usize)*4].copy_from_slice(&v.to_le_bytes());
-            }
+            page[4..8].copy_from_slice(&0u32.to_le_bytes()); // контрольная сумма (заполняется ниже)
+            page[8..12].copy_from_slice(&0x15u32.to_le_bytes()); // count = 21
+            // Записи [0xC..0x68): пустой резерв (нет фейковых бэд-блоков),
+            // 0 = свободная запись резервуара для 0xC00DE378/0xC00DE438.
+            page[0x0C..0x68].fill(0);
+            page[0x64..0x68].copy_from_slice(&0x0102_0304u32.to_le_bytes());
             // Карта всех 12 разделов из EFSPARTI: start/used/alloc.
             for (i, &(start, used, packed)) in n.efsparti.iter().enumerate() {
                 let o = 0x80 + i*0x10;
@@ -146,10 +155,11 @@ impl NandController {
             }
             page[0x308..0x30C].copy_from_slice(&(n.efsparti.len() as u32).to_le_bytes());
             page[0x30C..0x310].copy_from_slice(&(used.wrapping_shl(17)).to_le_bytes());
-            page[0x64..0x68].copy_from_slice(&0x0102_0304u32.to_le_bytes());
-            page[0x60] = 0; // байт контрольной суммы сначала обнуляется
+            // Контрольная сумма заголовка — в [4] (как пишет 0xC06362F4):
+            // обнуляем поле, считаем Σ(0..0x67) и кладём -(Σ)&0xFF.
+            page[4..8].copy_from_slice(&0u32.to_le_bytes());
             let sum: u32 = page[..0x68].iter().map(|&x| x as u32).sum();
-            page[0x60] = (0u32).wrapping_sub(sum) as u8;
+            page[4] = (0u32).wrapping_sub(sum) as u8;
             for blk in 0x3EAu32..=0x3FFu32 {
                 n.add(blk.wrapping_shl(0x11), page.clone());
             }
@@ -167,6 +177,19 @@ impl NandController {
         n.add(0xC80000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_NCB_DSP", 0x60000));
         n.add(0xCE0000, load_cla(&bin, "C3520XELaFleur.cla/ER_FLASH_CB_PAGE1", 0x600000));
         n.add(0x12E0000, load_cla(&bin, "C3520XELaFleur.cla/ER_RAM_CB", 0x40000));
+        // FAT-тома a/b/c/d (#08–#11 в .ptt) кладём по их логическим смещениям
+        // (block*0x20000), чтобы при чтении логических блоков a=153..d=880
+        // прошивка получала реальные FAT-разделы, а не 0xFF.
+        for (off, name) in [
+            (0x0132_0000u32, "C3520XF_Open_Europe_Common_FS_1.image"),
+            (0x03F6_0000,   "C3520XF_Open_Europe_Common_FS_2.image"),
+            (0x0546_0000,   "C3520XF_Open_Europe_Common_FS_3.image"),
+            (0x06E0_0000,   "C3520XF_Open_Europe_Common_FS_4.image"),
+        ] {
+            if let Ok(data) = fs::read(bin.join(name)) {
+                if !data.is_empty() { n.fs_ranges.push((off, data)); }
+            }
+        }
         n
     }
 
@@ -180,6 +203,24 @@ impl NandController {
     pub fn load_decompressed(&mut self, off: u32, data: Vec<u8>) {
         self.sparse.retain(|(o, _)| *o != off);
         if !data.is_empty() { self.sparse.push((off, data)); }
+    }
+
+    /// Модель factory-форматированного BML: базовый маппинг logical→physical.
+    /// На реальном устройстве эта таблица создаётся при форматировании NAND
+    /// (factory) и отсутствует в update-образе .smd; в application-прошивке её
+    /// инициализатора нет (проверено дизасмом всех писателей 0xC9EF5B34 и
+    /// полным 200M-трейсом). Здесь она строится из реальной таблицы разделов
+    /// EFSPARTI (.smd): каждый блок раздела отображается в себя (identity),
+    /// а логический блок 0 — на служебный блок с заголовком/дескрипторами.
+    pub fn factory_map(&self) -> Vec<(u32, u32)> {
+        let mut v = Vec::new();
+        v.push((0u32, 0x3E9u32));
+        for &(start, used, _packed) in &self.efsparti {
+            for b in 0..used {
+                v.push((start.wrapping_add(b), start.wrapping_add(b)));
+            }
+        }
+        v
     }
 
     /// Транслирует физический адрес NAND в номер упакованной страницы .smd.
@@ -198,6 +239,12 @@ impl NandController {
     }
 
     pub fn read_image(&self, addr: u32) -> u8 {
+        // Пользовательские FAT-тома FS_* (.ptt): отдаём напрямую из образа.
+        for &(o, ref d) in &self.fs_ranges {
+            if addr >= o && addr < o.wrapping_add(d.len() as u32) {
+                return d[(addr - o) as usize];
+            }
+        }
         // Сырые страницы NAND из дампа .smd имеют приоритет над
         // распакованными .cla: demand-paging разбирает заголовки страниц.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -247,6 +294,17 @@ impl NandController {
     /// Spare/OOB страницы: 3 байта ECC на каждый из 4 секторов по 512 байт
     /// со смещениями 1, 0x11, 0x21, 0x31 (как читает 0xC0A8A870).
     pub fn spare_for_page(&self, page_addr: u32) -> [u8; 0x40] {
+        if self.fs_ranges.iter().any(|&(o, ref d)| page_addr >= o && page_addr < o.wrapping_add(d.len() as u32)) {
+            let mut out = [0xFFu8; 0x40];
+            for sec in 0..4u32 {
+                let mut buf = [0u8; 512];
+                for i in 0..512usize { buf[i] = self.read_image(page_addr.wrapping_add(sec * 512 + i as u32)); }
+                let e = Self::sector_ecc(&buf);
+                let o = 1usize + sec as usize * 0x10;
+                out[o..o + 3].copy_from_slice(&e);
+            }
+            return out;
+        }
         if self.cla_ranges.iter().any(|&(o, len)| page_addr >= o && page_addr < o.wrapping_add(len)) {
             let mut out = [0xFFu8; 0x40];
             for sec in 0..4u32 {

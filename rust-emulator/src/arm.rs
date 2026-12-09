@@ -437,7 +437,8 @@ impl<'a> Arm<'a> {
         // 0xA000_0000..0xA080_0000 — demand-paged образ PAGE1 (до 0xA07668CC).
         let cur = self.r[15];
         if !(cur < 0x4_0000 || (cur >= 0xC000_0000 && cur < 0xC120_0000)
-             || (cur >= 0xA000_0000 && cur < 0xA080_0000)) {
+             || (cur >= 0xA000_0000 && cur < 0xA080_0000)
+             || (cur >= 0x2FFE_0000 && cur < 0x2FFF_0000)) {
             self.halted = true;
             self.halt_reason = format!("PC escaped code region at {:08x}", cur);
             return;
