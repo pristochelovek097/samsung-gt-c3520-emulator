@@ -28,3 +28,5 @@ cd .. && ./run.sh     # дашборд :8848
 ```
 
 Подробный журнал разбора — `arm-emulator/QMDC-ANALYSIS.md`.
+
+нужна прошивка (https://rutracker.org/forum/viewtopic.php?t=6947676)
