@@ -1,0 +1,38 @@
+name: Feature / task proposal
+description: Propose a device model, CPU feature, test, or docs improvement
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CPU / ARM / Thumb
+        - MMU / TCM / memory
+        - NAND / filesystems / BML
+        - LCD / DMA / display
+        - Peripherals (timers, OST, KPC, PMU)
+        - QMDC / .cla unpacker
+        - Tests / CI
+        - Docs / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / evidence
+      description: Relevant addresses, traces, docs, or firmware behavior (no firmware binaries).
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      placeholder: How will we know this is done? (test, trace line, screenshot, command)

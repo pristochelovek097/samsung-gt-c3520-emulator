@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Contributing guide
+    url: https://github.com/pristochelovek097/samsung-gt-c3520-emulator/blob/main/CONTRIBUTING.md
+    about: Build instructions, coding rules, and PR checklist
+  - name: Questions and ideas
+    url: https://github.com/pristochelovek097/samsung-gt-c3520-emulator/discussions
+    about: Ask a question or share a trace / research idea

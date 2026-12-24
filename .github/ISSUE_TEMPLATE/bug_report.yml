@@ -1,0 +1,45 @@
+name: Bug report
+description: Something in the emulator, CPU, device model, or docs is wrong
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** upload firmware, `.cla`, `.smd`, or full NAND dumps.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Expected vs actual behavior, including the last relevant log lines.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command / steps to reproduce
+      render: sh
+      placeholder: |
+        cd rust-emulator
+        cargo build --release
+        ./target/release/arm9 ../firmware/C3520XELJ1 1000 quiet --from-main --boot-workarounds
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware model/region (if boot-related)
+      placeholder: e.g. GT-C3520 firmware dump, no files attached
+  - type: input
+    id: commit
+    attributes:
+      label: Commit hash / version
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: OS, Rust version, flags, relevant env vars
+    validations:
+      required: true

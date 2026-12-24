@@ -1,32 +1,51 @@
 # Samsung GT-C3520 / PNX4910 emulator
 
-Эмулятор ARM926EJ-S (ARMv5TE) и QMDC-декодер прошивки Samsung C3520.
+[![CI](https://github.com/pristochelovek097/samsung-gt-c3520-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/pristochelovek097/samsung-gt-c3520-emulator/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+[![good first issues](https://img.shields.io/github/issues/pristochelovek097/samsung-gt-c3520-emulator/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/pristochelovek097/samsung-gt-c3520-emulator/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
-## Состав
-- `arm-emulator/src/arm/` — интерпретатор ARM/Thumb, CP15/MMU, IRQ/SVC, память.
-- `own-emulator/` — собственный J2ME/UI (OwnJ2ME), `PhoneShell`.
-- `launcher.py`, `web/` — дашборд на http://127.0.0.1:8848.
-- `freej2me/` — альтернативный J2ME-движок.
+Экспериментальный эмулятор телефона Samsung GT-C3520 (PNX4910) на Rust:
+ARM926EJ-S (ARMv5TE/Thumb), CP15/MMU/TCM, NAND, QMDC-распаковщик `.cla`,
+LCD 240×320 RGB565 и device-модели периферии.
 
-## Прорыв
-- QMDC: найден родной декодер в `.bootloader` по `0x2FFE4190`, Global Table
-  `0x2FFE9AB0` (256×uint16); формат чанка `QMDC + A/B/C/D` разобран полностью.
-  `qmdc_decode2.py` даёт бит-в-бит совпадение с родным кодом.
-- Распаковка MAIN/DSP/RAM: суммарный MAIN = `0x119FF5C` байт (ровно как в
-  заголовке `.cla`). `qmdc_unpack.py` пишет образы в `/tmp/opencode/dec/`.
-- Холодный старт `--start-root`: ROOT `0xC0000000` -> MMU/TTBR `0xC3BC4000` ->
-  вход в MAIN по `blx 0xC0058704`. Пошаговое сравнение с Unicorn 2.1.4:
-  1 858 821 инструкция совпала бит-в-бит; region setup честно возвращает `r0=0`.
+**Статус:** ранний WIP. CPU, память, NAND и QMDC работают; прошивка проходит
+инициализацию и PMG-обработку, но реальный кадр UI ещё не получен. Нужна помощь
+с LCD/DMA и post-boot планировщиком.
 
-## Сборка / запуск
-```
-cd arm-emulator && ./build.sh
-java -jar build/arm9.jar /home/bogdan/Downloads/C3520XELJ1 50000000 quiet --start-root --trace-mmio
-python3 qmdc_unpack.py
-python3 qmdc_decode2.py
-cd .. && ./run.sh     # дашборд :8848
+## Быстрый старт
+
+```sh
+# Нужен собственный дамп прошивки (в репозиторий он не входит):
+#   firmware/C3520XELJ1/...
+cd rust-emulator
+cargo build --release
+./target/release/arm9 ../firmware/C3520XELJ1 20000000 quiet --from-main --boot-workarounds
 ```
 
-Подробный журнал разбора — `arm-emulator/QMDC-ANALYSIS.md`.
+Кадры и дампы пишутся в `out/` (создаётся автоматически).
 
-нужна прошивка (https://rutracker.org/forum/viewtopic.php?t=6947676)
+## Структура
+
+- `rust-emulator/` — эмулятор; подробности в [`rust-emulator/README.md`](rust-emulator/README.md).
+- `docs/QMDC-ANALYSIS.md` — журнал реверс-инжиниринга прошивки и устройства.
+- `CONTRIBUTING.md` — как собрать, что писать и как открыть PR.
+
+## Участие
+
+Проект открыт для контрибьюторов: нужны тесты CPU/QMDC, device-модели,
+разбор загрузки, документация и баг-репорты. Смотри
+[`good first issue`](https://github.com/pristochelovek097/samsung-gt-c3520-emulator/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+и [`help wanted`](https://github.com/pristochelovek097/samsung-gt-c3520-emulator/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
+Перед PR прочитай [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## English
+
+Experimental Rust emulator of the Samsung GT-C3520 (PNX4910): ARM926EJ-S
+(ARMv5TE + Thumb), CP15/MMU/TCM, NAND, QMDC `.cla` unpacker, 240×320 RGB565
+LCD model. Early WIP: boot reaches firmware init/PMG stage, real UI frame is
+still missing. Contributions are very welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Лицензия
+
+[MIT](LICENSE). Прошивка и дампы устройств в репозитории не распространяются.
