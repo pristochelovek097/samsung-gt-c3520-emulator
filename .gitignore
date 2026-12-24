@@ -13,3 +13,10 @@ __pycache__/
 *.pyc
 *.log
 target/
+firmware/
+ref/
+out/
+*.ptt
+*.smh
+*.bootloader
+*.bootlcdact
