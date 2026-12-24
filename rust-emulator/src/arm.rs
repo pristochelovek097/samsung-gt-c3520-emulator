@@ -930,10 +930,13 @@ impl<'a> Arm<'a> {
                     self.set_nz(res); self.set_c(self.shifter_carry != 0); self.r[rd as usize] = res;
                     return;
                 }
-                // RSBS Rd, Rm, #0: операнд-назначение НЕ участвует в вычитании.
-                // Было `alu(3, a, b)` → Rm - Rd, из-за чего 0xC00DE392 получало
-                // ложное значение и падало с Report_Error(0xAC).
-                9 => { let res = self.alu(3, 0, b, true); self.set_nz(res); self.r[rd as usize] = res; return; }
+                // RSBS Rd, Rm, #0 (Thumb NEG): Rd = 0 - Rm.
+                // `alu` для op=3 (RSB) вычисляет b - a, поэтому минуенд —
+                // второй аргумент: alu(3, b, 0). Ранее здесь было alu(3, 0, b),
+                // что давало +Rm вместо -Rm: вертикальные предсказатели
+                // IFEG-декодера (`rsbs r5, r0, #0`) читали строку ВНИЗ вместо
+                // строки ВВЕРХ, из-за чего GT-C3520 логотип рассыпался.
+                9 => { let res = self.alu(3, b, 0, true); self.set_nz(res); self.r[rd as usize] = res; return; }
                 13 => { let res = a.wrapping_mul(b); self.r[rd as usize] = res; self.set_nz(res); return; }
                 15 => { let res = !b; self.set_nz(res); self.r[rd as usize] = res; return; }
                 _ => {}

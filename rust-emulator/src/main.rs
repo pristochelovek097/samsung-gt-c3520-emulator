@@ -42,7 +42,7 @@ fn load_partitions(mem: &mut Memory, dir: &str, boot: &[u8]) {
             if raw.len() < 0x2000 { continue; }
             let phys = u32::from_le_bytes(raw[8..12].try_into().unwrap());
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            // Декодируем всегда сами: внешний кэш /tmp/opencode/dec мог быть
+            // Декодируем всегда сами: внешний кэш мог быть
             // создан старой версией распаковщика (неверный слот PAGE1).
             let data = q.unpack_cla(&raw);
             mem.load(&data, phys);
@@ -53,7 +53,7 @@ fn load_partitions(mem: &mut Memory, dir: &str, boot: &[u8]) {
 }
 
 fn decompress_image_rgb565(dir: &str, boot: &[u8]) -> Vec<u8> {
-    if let Ok(v) = fs::read("/tmp/opencode/image_rgb565.bin") { return v; }
+    if let Ok(v) = fs::read("out/image_rgb565.bin") { return v; }
     let bmp_path = Path::new(dir).join("C3520XFLJ1_BIN/C3520XELaFleur.bmp");
     let Ok(raw) = fs::read(bmp_path) else { return Vec::new(); };
     let q = qmdc::Qmdc::new(boot);
@@ -98,15 +98,16 @@ fn boot_screen(dir: &str, boot: &[u8], gui: bool) {
         bm.lcd.push(v);
     }
     println!("[BOOTSCREEN] commands={} pixels={}", bm.lcd.commands, bm.lcd.pixels);
-    let _ = bm.lcd.save_png("/tmp/opencode/bootscreen.png");
+    let _ = bm.lcd.save_png("out/bootscreen.png");
     if gui {
-        println!("[GUI] кадр сохранён: /tmp/opencode/bootscreen.png (240x320 RGB565)");
+        println!("[GUI] кадр сохранён: out/bootscreen.png (240x320 RGB565)");
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = args.get(1).cloned().unwrap_or_else(|| "/home/bogdan/Downloads/C3520XELJ1".into());
+    let dir = args.get(1).cloned().unwrap_or_else(|| "firmware/C3520XELJ1".into());
+    let _ = fs::create_dir_all("out");
     let steps: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(500);
     let quiet = args.get(3).map(|s| s == "quiet").unwrap_or(false);
     let trace_io = args.iter().any(|a| a == "--trace-mmio");
@@ -207,7 +208,8 @@ fn main() {
     cpu.irq_limit = 0;
 
     if from_main {
-        if let Ok(text) = fs::read_to_string("/tmp/opencode/ref_main_entry.bin") {
+        let ref_dir = std::env::var("C3520_REF_DIR").unwrap_or_else(|_| "ref".into());
+        if let Ok(text) = fs::read_to_string(Path::new(&ref_dir).join("ref_main_entry.bin")) {
             let v = qmdc::parse_ref_lines(&text);
             if v.len() >= 17 {
                 for i in 0..16 { cpu.r[i] = v[i]; }
@@ -229,7 +231,8 @@ fn main() {
             (0x3000_0000, 0x3002_0000), (0x7000_0000, 0x7002_0000),
             (0x7400_0000, 0x7402_0000), (0x7D80_0000, 0x7D82_0000),
         ];
-        qmdc::load_ranges(cpu.mem, "/tmp/opencode/ref_main", &ranges);
+        let ref_prefix = Path::new(&ref_dir).join("ref_main").to_string_lossy().into_owned();
+        qmdc::load_ranges(cpu.mem, &ref_prefix, &ranges);
     }
     if start_root && !from_main {
         cpu.r[15] = 0xC000_0000;
@@ -240,8 +243,9 @@ fn main() {
     println!("[VAPA] count_va=c9b51bec -> {:08x}; table_va=c9c76be0 -> {:08x}; fb={:08x}",
         cpu.va2pa(0xC9B5_1BEC), cpu.va2pa(0xC9C7_6BE0), cpu.va2pa(0xC9F2_A254));
     let mut hist: HashMap<u32, u64> = HashMap::new();
+    let mut late_hist: HashMap<u32, u64> = HashMap::new();
+    let late_trace = std::env::var("LATE_TRACE").map(|v| v == "1").unwrap_or(false);
     let mut service10_done = false;
-    let mut bootmode_done = false;
     let mut irq_injected = false;
     let mut sys_open_count = 0u64;
     let mut out_iters = 0u32;
@@ -249,6 +253,16 @@ fn main() {
     let mut factory_boot0_done = false;
     let mut re_count = 0u32;
     let mut timer_irqs = 0u64;
+    let mut ost_irqs = 0u64;
+    let mut lcd_irqs = 0u64;
+    let mut nand_irqs = 0u64;
+    let mut hits_tick = 0u64;
+    let mut hits_isr2 = 0u64;
+    let mut hits_disp = 0u64;
+    let mut hits_idle = 0u64;
+    let mut hits_ebe8 = 0u64;
+    let mut hits_pmg = 0u64;
+    let mut hits_logo = 0u64;
     let mut dump_seen = false;
     let mut strings_seen: HashSet<String> = HashSet::new();
     let mut idle_hits = 0u64;
@@ -256,11 +270,19 @@ fn main() {
     let mut vec_restores = 0u64;
     let mut saw_os_init = false;
     let mut saw_dispatch = false;
+    let probe_pcs: Vec<u32> = std::env::var("PROBE_PCS").ok().map(|v| v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+    let mut probe_hits: HashMap<u32, u64> = HashMap::new();
+    let watch_vas: Vec<u32> = std::env::var("WATCH_VAS").ok().map(|v| v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+    let wpa: Vec<u32> = watch_vas.iter().map(|&v| cpu.va2pa(v)).collect();
+    cpu.mem.watch_pas = wpa;
+    let probe_max: u64 = std::env::var("PROBE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     let t0 = Instant::now();
 
     // Region$$Table ROOT 0x2C08: src=0xC0008D04, dst VA 0x00010000,
     // dst_end=0x000108B8 → длина 0x8B8; PA-адрес 0x2FFE0000.
-    if let Ok(rootd) = fs::read("/tmp/opencode/dec/ER_FLASH_CB_ROOT.bin") {
+    let root_cla = Path::new(&dir).join("C3520XFLJ1_BIN/C3520XELaFleur.cla/ER_FLASH_CB_ROOT");
+    if let Ok(raw) = fs::read(&root_cla) {
+        let rootd = qmdc::Qmdc::new(&boot).unpack_cla(&raw);
         let off = 0x8D04usize;
         let n = 0x8B8usize.min(rootd.len().saturating_sub(off));
         for k in 0..n { cpu.mem.write8(0x2FFE_0000u32.wrapping_add(k as u32), rootd[off+k] as u32); }
@@ -272,10 +294,78 @@ fn main() {
     let p1c = cpu.va2pa(0xCA7D_966C); cpu.mem.write32(p1c, 0x0001_0000);
     let p18 = cpu.va2pa(0xCA7D_9668); cpu.mem.write32(p18, 0x40);
     let p10 = cpu.va2pa(0xCA7D_9660); cpu.mem.write32(p10, 1);
-    cpu.mem.watch_addr = 0xC02D_2954;
+    cpu.mem.watch_addr = std::env::var("WATCH_PA").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"),16).ok()).unwrap_or(0xC02D_2954);
     for i in 0..steps {
         if cpu.halted { break; }
         let pc = cpu.r[15];
+        if std::env::var("IDLE_TRACE").map(|v| v == "1").unwrap_or(false) && pc == 0xC005_C628 {
+            println!("[MAIN_IN] step={} lr={:08x} sp={:08x} cpsr={:08x}", i, cpu.r[14], cpu.r[13], cpu.cpsr);
+        }
+        if !probe_pcs.is_empty() && probe_pcs.contains(&(pc & !1)) {
+            let e = probe_hits.entry(pc & !1).or_insert(0);
+            *e += 1;
+            if *e <= probe_max {
+                println!("[PROBE] step={} pc={:08x} lr={:08x} sp={:08x} cpsr={:08x} r0={:08x} r1={:08x} r2={:08x} r3={:08x}", i, pc, cpu.r[14], cpu.r[13], cpu.cpsr, cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
+            }
+        }
+        if (pc & !1) == 0xC03A_A3CC { hits_tick += 1; if hits_tick <= 3 || hits_tick % 50 == 0 { println!("[TICK] step={} lr={:08x} sp={:08x} r0={:08x} cpsr={:08x}", i, cpu.r[14], cpu.r[13], cpu.r[0], cpu.cpsr); } }
+        if pc == 0xC036_879E { hits_isr2 += 1; }
+        if pc == 0xC0A8_EFE4 { hits_disp += 1; }
+        if (pc & !1) == 0xC005_C6DA { hits_idle += 1; }
+        if (pc & !1) == 0xC005_EBE8 { hits_ebe8 += 1; }
+        if (pc & !1) == 0xC01A_9FAC { hits_pmg += 1; }
+        if pc == 0xC03E_5944 { hits_logo += 1; println!("[LOGO] step={} lr={:08x} r0={:08x}", i, cpu.r[14], cpu.r[0]); }
+        if std::env::var("IDLE_TRACE").map(|v| v == "1").unwrap_or(false) {
+            static mut LAST: u32 = 0;
+            unsafe {
+                if i >= 18_000_000 && ((pc & !1) == 0xC005_C6D4 || (pc & !1) == 0xC005_C6DA) && LAST != (pc & !1) {
+                    println!("[IDLE_IN] step={} pc={:08x} lr={:08x} sp={:08x} cpsr={:08x} r0={:08x}", i, pc, cpu.r[14], cpu.r[13], cpu.cpsr, cpu.r[0]);
+                    let sp = cpu.r[13];
+                    for k in 0..8u32 { let pa = cpu.va2pa(sp.wrapping_add(k*4)); print!(" {:08x}", cpu.mem.read32(pa)); }
+                    println!();
+                }
+                LAST = pc & !1;
+            }
+        }
+        if late_trace && i >= 21_200_000 && (i & 255) == 0 {
+            *late_hist.entry(pc & !1).or_insert(0) += 256;
+        }
+        if late_trace && i >= 21_200_000 && (i % 100_000) == 0 {
+            let lr = cpu.r[14]; let sp = cpu.r[13];
+            println!("[LT] step={} pc={:08x} lr={:08x} sp={:08x} cpsr={:08x}", i, pc, lr, sp, cpu.cpsr);
+            for k in 0..8u32 {
+                let pa = cpu.va2pa(sp.wrapping_add(k*4));
+                print!(" {:08x}", cpu.mem.read32(pa));
+            }
+            println!();
+        }
+        if std::env::var("LOGO_TRACE").map(|v| v == "1").unwrap_or(false) && pc == 0xC03E_5944 {
+            let fl = cpu.va2pa(0xC9CA_0178);
+            let fv = cpu.mem.read32(fl);
+            println!("[LG] step={} lr={:08x} r0={:08x} sp={:08x} flags={:08x}", i, cpu.r[14], cpu.r[0], cpu.r[13], fv);
+            let sp = cpu.r[13];
+            for k in 0..12u32 {
+                let pa = cpu.va2pa(sp + k*4);
+                let v = cpu.mem.read32(pa);
+                print!(" [sp+{:02x}]={:08x}", k*4, v);
+                if k % 4 == 3 { println!(); }
+            }
+            println!();
+        }
+        if std::env::var("TRACE_BOOT").map(|v| v == "1").unwrap_or(false) {
+            if pc == 0xC01A_9FAC {
+                println!("[TB] step={} UPD idx={}", i, cpu.r[0]);
+            }
+            if pc == 0xC030_EB30 && cpu.r[1] > 1024 {
+                println!("[TB] step={} CKSUM r0={:08x} r1={} lr={:08x}", i, cpu.r[0], cpu.r[1], cpu.r[14]);
+            }
+            if pc == 0xC01D_2CD0 {
+                println!("[TB] step={} LOAD idx={}", i, cpu.r[0]);
+            }
+            if i >= 19_000_000 && (i % 250_000) == 0 {
+                println!("[TP] step={} pc={:08x} lr={:08x} cpsr={:08x} r0={:08x} r1={:08x}", i, pc, cpu.r[14], cpu.cpsr, cpu.r[0], cpu.r[1]);
+            }
+        }
         cpu.mem.watch_pc = pc;
         cpu.mem.trace_step = i;
         cpu.mem.clock = i as u64;
@@ -316,10 +406,6 @@ fn main() {
                 cpu.mem.write32(0xC1AB_0010, 0xC1AB_0000);
                 cpu.mem.write32(0xC1C7_6C30, 0xC1AB_0010);
                 if !quiet { println!("[SERVICE10] step={}", cpu.instructions); }
-            }
-            if cpu.instructions == 1000 && !bootmode_done {
-                bootmode_done = true;
-                cpu.mem.write32(0xC1CA_0178, 0x2000_0000);
             }
         }
         // Ранее здесь был PC-хук на 0xC043_3714, который «восстанавливал» таблицу
@@ -405,7 +491,22 @@ fn main() {
                     cpu.mem.set_mmio(0x7000_102C, src);
                     cpu.mem.ost.delivered = true;
                     cpu.inject_irq();
+                    ost_irqs += 1;
                 }
+            }
+        }
+        // LCD/AUXPAR (INTC src 17): завершение трансфера панели поднимает
+        // биты готовности статуса и должно вызвать ISR 0xC041B2F8, который
+        // подтверждает статус и освобождает видео-блокировку (callback
+        // [0xCA768240+0x10] -> 0xC037B78C), иначе следующий display-update
+        // уходит в watchdog 0xC037B798 (Report 1,0x3D).
+        if workarounds && from_main && cpu.mem.lcd_irq_pending
+            && (cpu.cpsr & 0x80) == 0 && (cpu.cpsr & 0x1F) != 0x12
+            && cpu.irq_takeable() {
+            if cpu.mem.lcd_take_irq() {
+                cpu.mem.set_mmio(0x7000_102C, 17);
+                cpu.inject_irq();
+                lcd_irqs += 1;
             }
         }
         // Вектор IRQ в ITCM может быть затёрт ядром — восстанавливаем.
@@ -459,6 +560,7 @@ fn main() {
                 cpu.mem.nand.irq_servicing = true;
                 cpu.mem.set_mmio(0x7000_102C, 17);
                 cpu.inject_irq();
+                nand_irqs += 1;
             }
         }
         // NAND Read ID (0x90): DMA завершился — записываем канонический ID в буфер.
@@ -568,6 +670,7 @@ fn main() {
     for &(a,v) in cpu.mem.pmu_writes.iter().take(24) { println!("[PMU] {:08x} = {:08x}", a, v); }
     println!("[SYSOPEN] {}", sys_open_count);
     println!("[RE] count={}", re_count);
+    println!("[CNT] tick={} isr2={} disp={} idle={} ebe8={} pmg={} logo={} ost_irq={} lcd_irq={} nand_irq={}", hits_tick, hits_isr2, hits_disp, hits_idle, hits_ebe8, hits_pmg, hits_logo, ost_irqs, lcd_irqs, nand_irqs);
     println!("[IRQOPEN] steps={} halted={} reason={} os_init={} dispatch={}",
              cpu.irq_open_steps, cpu.halted, cpu.halt_reason, saw_os_init, saw_dispatch);
     println!("[WFI] count={} data_abort={} prefetch_abort={}", cpu.wfi_count,
@@ -607,6 +710,12 @@ fn main() {
         println!("[GUI] enabled={} open={} fb=240x320", gui, gui_open);
     }
     println!("[HOTPC] {}", top.join(" "));
+    if late_trace {
+        let mut v: Vec<_> = late_hist.into_iter().collect();
+        v.sort_by(|a,b| b.1.cmp(&a.1));
+        let top2: Vec<String> = v.into_iter().take(40).map(|(pc,n)| format!("{:08x}:{}",pc,n)).collect();
+        println!("[LATEHOT] {}", top2.join(" "));
+    }
     println!("[ABORT] data={} prefetch={} far={:08x} fsr={:08x}", cpu.data_aborts, cpu.prefetch_aborts, cpu.fault_far, cpu.fault_fsr);
     for &(n, pc, far, fsr) in cpu.abort_first.iter().take(10) {
         println!("[ABORT] #{} pc={:08x} far={:08x} fsr={:02x}", n, pc, far, fsr);
@@ -639,6 +748,25 @@ fn main() {
         }
     }
     if start_root || from_main {
-        let _ = cpu.mem.lcd.save_png("/tmp/opencode/bootscreen_rust.png");
+        let _ = cpu.mem.lcd.save_png("out/bootscreen_rust.png");
+    }
+    if std::env::var("DUMP_ITCM").map(|v| v=="1").unwrap_or(false) {
+        let _ = fs::write("out/itcm_end.bin", &cpu.mem.itcm);
+        let _ = fs::write("out/sram_end.bin", &cpu.mem.sram);
+        let _ = fs::write("out/dram_end.bin", &cpu.mem.dram);
+        let mut pgs = Vec::new();
+        let mut keys: Vec<u32> = cpu.mem.pages.keys().copied().collect();
+        keys.sort();
+        for &k in &keys {
+            pgs.extend_from_slice(&k.to_le_bytes());
+            pgs.extend_from_slice(&cpu.mem.pages[&k][..]);
+        }
+        let _ = fs::write("out/pages_end.bin", &pgs);
+        for a in [0x10714u32,0x10000,0x30010028,0x300100f0] {
+            let pa = cpu.va2pa(a);
+            println!("[MAP] {:08x} -> {:08x}", a, pa);
+        }
+        println!("[PAGES] {}", keys.len());
+        println!("[RPC] pc={:08x} lr={:08x} cpsr={:08x}", cpu.r[15], cpu.r[14], cpu.cpsr);
     }
 }

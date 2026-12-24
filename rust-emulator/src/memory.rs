@@ -23,6 +23,7 @@ pub struct Memory {
     pub watch_addr: u32,
     pub watch_pc: u32,
     pub watch_hits: Vec<(u32, u32, u32, u32)>,
+    pub watch_pas: Vec<u32>,
     pub code_watch_enabled: bool,
     pub code_writes: Vec<(u32, u32, u32, u32)>,
     pub text_readonly: bool,
@@ -57,6 +58,8 @@ pub struct Memory {
     /// Power/PMU-блок `0x70008000`: защёлкнутое значение регистра запроса
     /// питания `+0x30`, отдаваемое как статус готовности `+0x34`.
     pub power_ready: u32,
+    /// LCD/AUXPAR INTC source 17: трансфер панели завершён, ожидает IRQ.
+    pub lcd_irq_pending: bool,
 }
 
 /// Один канал DMA-контроллера `0x74008000`.
@@ -114,6 +117,19 @@ pub const OST_START: u64 = 6_000_000;
 /// насыщается на этом значении, а `pending` выставляется на каждом периоде.
 pub const OST_PERIOD: u16 = 1;
 
+/// Делитель свободно-бегущего 64-битного таймера `0x70017040` относительно
+/// числа инструкций эмуляции. На железе это отдельный аппаратный счётчик с
+/// фиксированной частотой, а НЕ счётчик инструкций; отношение «инструкций на
+/// тик» = частота ядра / частота таймера. Для PNX4910 (ARM926 ~200 МГц,
+/// свободно-бегущий таймер ~1 МГц) это ~200 инструкций на тик. Если отдавать
+/// сырой счётчик инструкций (делитель 1), любой busy-wait прошивки «съедает»
+/// в сотни раз больше тиков, чем на железе, и таймаутные проверки ложно
+/// срабатывают. Конкретно: watchdog `0xC037B798` (300 busy-wait итераций ≈
+/// 42368 инструкций) должен уложиться в `0x7D0`=2000 тиков; при делителе 1 это
+/// 42368 тиков → `Report(1, 0x3D000800)` → аварийный power-off `0xC03E00E4`
+/// на шаге ~6.52M. При делителе 200 это 212 тиков < 2000 — как на железе.
+pub const FREERUN_DIV: u64 = 200;
+
 /// Аппаратный OS-таймер PNX4910 (блок `0x30010000`, INTC src 2).
 ///
 /// Счётчик `[0x300106E0]` (`0x300106C0+0x20`) — аппаратный, свободно-бегущий:
@@ -170,7 +186,7 @@ impl Memory {
             nand: NandController::new(dir),
             lcd: LcdController::new(),
             io_seen: HashMap::new(),
-            watch_addr: 0, watch_pc: 0, watch_hits: Vec::new(),
+            watch_addr: 0, watch_pc: 0, watch_hits: Vec::new(), watch_pas: Vec::new(),
             code_watch_enabled: false, code_writes: Vec::new(),
             text_readonly: false,
             pt_watch_enabled: false, pt_writes: Vec::new(), fifo_bytes: Vec::new(), pmu_writes: Vec::new(),
@@ -181,6 +197,7 @@ impl Memory {
             ost: Ost::default(),
             kpc_fifo: [0x80, 0x80],
             power_ready: 0,
+            lcd_irq_pending: false,
         }
     }
 
@@ -345,12 +362,21 @@ impl Memory {
             }
         }
         if n == 12 {
+            if std::env::var("LCD_TRACE").map(|v| v == "1").unwrap_or(false) {
+                eprintln!("[LCDT] step={} n12 src={:08x} count={:x} pc={:08x} lcd_pix={} frames={}", self.trace_step, ch.src, ch.count, self.watch_pc, self.lcd.pixels, self.lcd.frames);
+            }
             // Канал 12 — трансфер кадра панели (0xC0449BE0): count в байтах,
             // RGB565. Прошивка один раз ставит полный кадр 240*320*2=0x25800
             // (src=0xC27ED978). Устройство выдаёт его построчно на панель;
             // завершение поднимает биты 9/10 статуса GiSPort, по которым ISR
             // 0xC041B2F8 закрывает кадр и запускает следующий.
             let bytes = ch.count as usize;
+            // Полноэкранный кадр 240*320 RGB565 = 0x25800 байт начинает новый
+            // кадр панели (курсор с (0,0)); мелкие частичные трансферы до него
+            // не должны сдвигать изображение.
+            if bytes >= 240 * 320 * 2 {
+                self.lcd.begin_frame();
+            }
             let words = (bytes / 4).min(240 * 320 / 2);
             for k in 0..words {
                 let w = self.read32_raw(ch.src.wrapping_add((k as u32) * 4));
@@ -358,6 +384,7 @@ impl Memory {
                 self.lcd.push((w >> 16) as u16);
             }
             self.lcd.transfer_done();
+            self.lcd_irq_pending = true;
         }
         self.dma.ch[n].status |= 0xC0; // биты [7:6] = 3
         self.dma.ch[n].count = 0;
@@ -458,6 +485,14 @@ impl Memory {
         if pend & 0x1F != 0 { return Some(18); }
         if pend & (0x1F << 5) != 0 { return Some(25); }
         None
+    }
+
+    /// Взять отложенный LCD/AUXPAR IRQ (INTC src 17).
+    #[inline]
+    pub fn lcd_take_irq(&mut self) -> bool {
+        let p = self.lcd_irq_pending;
+        self.lcd_irq_pending = false;
+        p && self.lcd.status_bits() != 0
     }
 
     /// Продвинуть модельный OS-таймер: счётчик `[0x300106E0]` насыщается на
@@ -570,6 +605,13 @@ impl Memory {
 
     #[inline]
     fn note_write(&mut self, addr: u32, old: u32, new: u32) {
+        if !self.watch_pas.is_empty() {
+            for &wa in &self.watch_pas {
+                if (addr & !3) == (wa & !3) {
+                    println!("[WVA] step={} pc={:08x} addr={:08x} {:08x}->{:08x}", self.trace_step, self.watch_pc, addr, old, new);
+                }
+            }
+        }
         if old == new { return; }
         if self.watch_addr != 0 && (addr == self.watch_addr || (addr & !3) == (self.watch_addr & !3)) {
             if self.watch_hits.len() < 64 {
@@ -669,6 +711,28 @@ impl Memory {
         // делителе 24 — ~7 тиков, ассерт проходит.
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && (addr & !3) == 0x7800_7018 { return ((self.clock / 24) & 0xFFFF) as u32; }
+        // Два UART-контроллера PNX4910 (UART0 0x78008000, UART1 0x78000000).
+        // HAL-статус `+0xC`: бит0 = есть принятый байт, бит17 = TX занят
+        // (0xC03C4A98 возвращает его, 0xC023AD44 читает бит0, 0xC028A164
+        // ждёт сброса бита17 перед записью в `+0x10`). Внешнего источника
+        // байтов в эмуляторе нет, поэтому RX пуст, а TX готов: `+0xC` = 0,
+        // `+0x10` (RX data) = 0. Ранее здесь безусловно отдавался байт 0x4F
+        // с флагом готовности: boot-probe 0xC0058D84 принимал его за
+        // «причину включения 0x4F», и 0xC02D8E1C включал тестовый TAT-экран.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            if std::env::var("UART_TAT").map(|v| v == "1").unwrap_or(false) {
+                match addr & !3 {
+                    0x7800_000C | 0x7800_800C => return 1,
+                    0x7800_0010 | 0x7800_8010 => return 0x4F,
+                    _ => {}
+                }
+            }
+            match addr & !3 {
+                0x7800_000C | 0x7800_800C => return 0,
+                0x7800_0010 | 0x7800_8010 => return 0,
+                _ => {}
+            }
+        }
         // Периферия 0x7E000000: файл регистров. Командный бит 1 в 0x7E000140 —
         // самосбрасываемый (устройство мгновенно завершает команду), поэтому
         // на чтении он снят.
@@ -684,8 +748,8 @@ impl Memory {
             // корректный LDRD навсегда зависает в цикле ожидания дедлайна.
             // Это модель штатного регистра, не RAM-патч и не PC-хук.
             match addr & !3 {
-                0x7001_7040 => return self.clock as u32,
-                0x7001_7044 => return (self.clock >> 32) as u32,
+                0x7001_7040 => return (self.clock / FREERUN_DIV) as u32,
+                0x7001_7044 => return ((self.clock / FREERUN_DIV) >> 32) as u32,
                 _ => {}
             }
             if self.nand.active {
@@ -766,10 +830,16 @@ impl Memory {
         // Базовый DMA: запись бита завершения/стата в 0x70004008 завершает трансфер.
         if (addr & !3) == 0x7000_4008 && (value & 0x4000_0000) != 0
             && (self.watch_pc == 0xC038_7500 || self.watch_pc == 0xC01C_24B4) {
+            if std::env::var("LCD_TRACE").map(|v| v == "1").unwrap_or(false) {
+                eprintln!("[LCDT] step={} frames++ pc={:08x} pix={}", self.trace_step, self.watch_pc, self.lcd.pixels);
+            }
             self.lcd.frames += 1;
         }
         // GiSPort: команда старта трансфера 0x7400213C=1 → статус завершения.
         if (addr & !3) == 0x7400_213C && (value & 0xFF) == 1 {
+            if std::env::var("LCD_TRACE").map(|v| v == "1").unwrap_or(false) {
+                eprintln!("[LCDT] step={} trig213C pc={:08x} pix={} cursor={}", self.trace_step, self.watch_pc, self.lcd.pixels, self.lcd.cursor);
+            }
             self.mmio.insert(0x7400_202C, 0x8000_0600);
         }
         // INTC ack: write-1-to-clear активного источника. Диспетчер `0x10180`
@@ -875,6 +945,14 @@ impl Memory {
             let b1 = self.nand.read(crate::nand::BASE) & 0xFF;
             return b0 | (b1 << 8);
         }
+        // UART0/UART1 (см. read32): RX пуст, TX готов.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            match addr & !1 {
+                0x7800_000C | 0x7800_800C => return 0,
+                0x7800_0010 | 0x7800_8010 => return 0,
+                _ => {}
+            }
+        }
         let a = addr & !1;
         if let Some((bank, o)) = self.flat_idx(a) {
             let s = match bank { 0 => &self.itcm, 1 => &self.dram, _ => &self.sram };
@@ -908,6 +986,14 @@ impl Memory {
     #[inline]
     pub fn read8(&mut self, addr: u32) -> u32 {
         self.trace_access(addr, false, 0, 1);
+        // UART0/UART1 (см. read32): RX пуст, TX готов.
+        if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+            match addr & !3 {
+                0x7800_000C | 0x7800_800C => return 0,
+                0x7800_0010 | 0x7800_8010 => return 0,
+                _ => {}
+            }
+        }
         if crate::memory::WORKAROUNDS.load(std::sync::atomic::Ordering::Relaxed)
            && self.nand.active && addr == 0x7400_2020 && self.nand.pio_remaining > 0 {
             return self.nand.read(crate::nand::BASE) & 0xFF;

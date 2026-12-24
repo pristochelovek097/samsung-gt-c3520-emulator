@@ -142,14 +142,14 @@ impl NandController {
             // на первом пустом (-1) дескрипторе. Сжатая таблица из
             // ER_FLASH_CB_PAGE1.bin содержит не адреса блоков, а смещения
             // распакованных страниц, поэтому 0xC016FF10 её отвергал.
-            if let Ok(smd) = fs::read("/home/bogdan/Downloads/C3520XELJ1/C3520XFLJ1_C352WOXELJ1.smd") {
+            if let Ok(smd_desc) = fs::read(&smd) {
                 let ndesc = 7usize;
-                if smd.len() >= 0xD58 + ndesc * 0x18 {
+                if smd_desc.len() >= 0xD58 + ndesc * 0x18 {
                     let dst = 0x300 + (32 - ndesc) * 0x18;
                     for i in 0..ndesc {
                         let src = 0xD58 + ((ndesc + 1 - i) % ndesc) * 0x18;
                         page[dst + i*0x18..dst + (i+1)*0x18]
-                            .copy_from_slice(&smd[src..src + 0x18]);
+                            .copy_from_slice(&smd_desc[src..src + 0x18]);
                     }
                 }
             }
