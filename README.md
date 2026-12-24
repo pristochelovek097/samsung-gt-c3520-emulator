@@ -25,6 +25,14 @@ cargo build --release
 
 Кадры и дампы пишутся в `out/` (создаётся автоматически).
 
+## Логи
+
+Реальные фрагменты трейсов (40M и 20M инструкций):
+
+![40M boot trace](docs/screenshots/boot-trace-40m.png)
+
+![PMG pass and firmware logs](docs/screenshots/pmg-pass-20m.png)
+
 ## Структура
 
 - `rust-emulator/` — эмулятор; подробности в [`rust-emulator/README.md`](rust-emulator/README.md).
