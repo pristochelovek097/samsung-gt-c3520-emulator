@@ -280,13 +280,15 @@ fn main() {
 
     // Region$$Table ROOT 0x2C08: src=0xC0008D04, dst VA 0x00010000,
     // dst_end=0x000108B8 → длина 0x8B8; PA-адрес 0x2FFE0000.
-    let root_cla = Path::new(&dir).join("C3520XFLJ1_BIN/C3520XELaFleur.cla/ER_FLASH_CB_ROOT");
-    if let Ok(raw) = fs::read(&root_cla) {
-        let rootd = qmdc::Qmdc::new(&boot).unpack_cla(&raw);
-        let off = 0x8D04usize;
-        let n = 0x8B8usize.min(rootd.len().saturating_sub(off));
-        for k in 0..n { cpu.mem.write8(0x2FFE_0000u32.wrapping_add(k as u32), rootd[off+k] as u32); }
-        println!("[ITCMOVL] {} bytes", n);
+    if std::env::var("C3520_ITCM_OVERLAY").map(|v| v == "1").unwrap_or(false) {
+        let root_cla = Path::new(&dir).join("C3520XFLJ1_BIN/C3520XELaFleur.cla/ER_FLASH_CB_ROOT");
+        if let Ok(raw) = fs::read(&root_cla) {
+            let rootd = qmdc::Qmdc::new(&boot).unpack_cla(&raw);
+            let off = 0x8D04usize;
+            let n = 0x8B8usize.min(rootd.len().saturating_sub(off));
+            for k in 0..n { cpu.mem.write8(0x2FFE_0000u32.wrapping_add(k as u32), rootd[off+k] as u32); }
+            println!("[ITCMOVL] {} bytes", n);
+        }
     }
     // Инициализация контекста 0xCA7D9650 (как в 0xC0A67DB8): база кучи —
     // свободный SDRAM выше .bss (~0xCA7E0000), зазор до стека 0x10000.
